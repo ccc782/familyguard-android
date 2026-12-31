@@ -135,7 +135,6 @@ class FamilyActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         FamilyLinkService.start(this)
-        showPermWizardSummaryIfAny()
         if (currentFocus !is EditText) rebuildWizard()
         rebuildCurrentTab()
         uiHandler.removeCallbacks(locRefreshRunner)
@@ -145,48 +144,7 @@ class FamilyActivity : AppCompatActivity() {
     }
 
     private fun showPermissionReportDialog() {
-        try {
-            val report = FamilyA11yService.buildPermissionReport(this)
-            val d = AppleStyle.appleDialogBuilder(this).setTitle("权限开启项检测结果").setMessage(report)
-                .setPositiveButton("一键开启（去自动补开）") { _, _ ->
-                    val r = FamilyA11yService.startOneClickPermissions(this)
-                    if (!FamilyA11yService.permissionWizardRunning) toast(r)
-                }
-                .setNegativeButton("知道了", null).create()
-            d.show()
-            AppleStyle.styleDialog(d)
-        } catch (e: Exception) {
-            toast("检测失败：" + (e.message ?: ""))
-        }
-    }
-
-    private var lastSummaryShownText: String = ""
-    private fun showPermWizardSummaryIfAny() {
-        try {
-            if (FamilyA11yService.permissionWizardRunning) return
-            val summary = store.getSetting("perm_wizard_last_summary", "")
-            if (summary.isBlank() || summary == lastSummaryShownText) return
-            // 延迟到 onResume 完成后弹窗，避免与当前界面重建冲突
-            uiHandler.postDelayed({
-                try {
-                    if (isFinishing || FamilyA11yService.permissionWizardRunning) return@postDelayed
-                    val cur = store.getSetting("perm_wizard_last_summary", "")
-                    if (cur.isBlank() || cur == lastSummaryShownText) return@postDelayed
-                    lastSummaryShownText = cur
-                    store.putSetting("perm_wizard_last_summary", "") // 弹出即清除存储，防止重启后重复弹旧汇总挡界面
-                    val d = AppleStyle.appleDialogBuilder(this).setTitle("权限自动开启汇总").setMessage(cur)
-                        .setPositiveButton("继续第2步") { _, _ ->
-                            try { switchTab(1) } catch (_: Exception) {}
-                        }
-                        .setNeutralButton("一键开启补开") { _, _ ->
-                            toast(FamilyA11yService.startOneClickPermissions(this))
-                        }
-                        .setNegativeButton("知道了", null).create()
-                    d.show()
-                    AppleStyle.styleDialog(d)
-                } catch (_: Exception) {}
-            }, 700L)
-        } catch (_: Exception) {}
+        com.neubofy.veto.family.permissions.PermissionCenterActivity.start(this)
     }
 
     override fun onPause() {
@@ -650,23 +608,19 @@ class FamilyActivity : AppCompatActivity() {
             return
         }
 
-        // Step 1 —— 用户指定：只保留「一键开启」和「检测开启项是否完成」两个按钮
-        stepHeader(w, "第1步 · 开启全部权限", if (corePermsOk) "已就绪" else "先开启权限", corePermsOk)
-        btn(btnRow(w), "一键开启", AppleStyle.BtnStyle.SUCCESS, fullWidth = true) {
-            val r = FamilyA11yService.startOneClickPermissions(this)
-            if (!FamilyA11yService.permissionWizardRunning) {
-                val d = AppleStyle.appleDialogBuilder(this).setTitle("先开启无障碍").setMessage(r)
-                    .setPositiveButton("去开启无障碍") { _, _ ->
-                        try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Exception) {}
-                    }.setNegativeButton("知道了", null).create()
-                d.show()
-                AppleStyle.styleDialog(d)
-            }
+        // Step 1 —— Phase 1 九大类权限中心（手动授权 + 实时检测）
+        val nineStats = try {
+            val states = com.neubofy.veto.family.permissions.PermissionCatalog.evaluateAll(this)
+            com.neubofy.veto.family.permissions.PermissionPolicyEngine.computeReadyStats(states)
+        } catch (_: Exception) { Pair(0, 9) }
+        stepHeader(w, "第1步 · 九大类权限管理", "已就绪 ${nineStats.first}/${nineStats.second}", nineStats.first == nineStats.second)
+        btn(btnRow(w), "九大类权限管理（去系统开启）", AppleStyle.BtnStyle.SUCCESS, fullWidth = true) {
+            com.neubofy.veto.family.permissions.PermissionCenterActivity.start(this@FamilyActivity)
         }
         btn(btnRow(w), "检测开启项是否完成", AppleStyle.BtnStyle.TINTED_BLUE, fullWidth = true) {
             showPermissionReportDialog()
         }
-        bodyText(w, "操作顺序：先点「一键开启」让无障碍自动按顺序开权限 → 跑完自动回来 → 点「检测开启项是否完成」核对 → 全部 ✅ 后进第 2 步建/进家庭。", 13f)
+        bodyText(w, "说明：所有权限均由你本人在系统弹窗或系统设置页手动开启（不做无障碍代点、不静默授权）；无障碍也请手动进系统设置开启。进入九大类管理页可查看每项实时状态并手动授权。", 13f)
         detailTv.visibility = View.GONE
         w.addView(AppleStyle.makeSeparator(this))
         // Step 2
@@ -1862,11 +1816,13 @@ canvas{width:100%;height:236px;display:block;border:1px solid #E5E5EA;border-rad
         groupHeader(box, "权限与系统防护")
         val c1 = card(box)
         titleText(c1, "① 权限、Device Owner 与保活设置")
-        btn(btnRow(c1), "一键自动开启全部权限（无障碍代点）", AppleStyle.BtnStyle.SUCCESS, fullWidth = true) {
-            val r = com.neubofy.veto.family.a11y.FamilyA11yService.startOneClickPermissions(this)
-            toast(r)
+        btn(btnRow(c1), "九大类权限管理（手动去系统开启）", AppleStyle.BtnStyle.SUCCESS, fullWidth = true) {
+            com.neubofy.veto.family.permissions.PermissionCenterActivity.start(this)
         }
-        bodyText(c1, "只需先去无障碍设置把「家庭守护安全辅助」打开，再点这个按钮，电池白名单、设备管理器、定位相机麦克风权限会自动翻页点好。", 13f)
+        btn(btnRow(c1), "检测开启项是否完成", AppleStyle.BtnStyle.TINTED_BLUE, fullWidth = true) {
+            com.neubofy.veto.family.permissions.PermissionCenterActivity.start(this)
+        }
+        bodyText(c1, "九大类权限按 Android 版本与厂商分派：全部由你手动在系统弹窗或系统设置页确认开启，页面返回自动实时刷新，撤销权限自动识别。", 13f)
         val bRow1 = btnRow(c1)
         btn(bRow1, "一键申请运行时权限", AppleStyle.BtnStyle.PRIMARY) { requestAllRuntimePermissions() }
         btn(bRow1, "Veto 权限管理页", AppleStyle.BtnStyle.TINTED_BLUE) {
@@ -1919,13 +1875,13 @@ canvas{width:100%;height:236px;display:block;border:1px solid #E5E5EA;border-rad
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
         })
         stRow.addView(AppleStyle.makeBadge(this, "服务连接：${if (a11yConn) "正常" else "未连接"}", if (a11yConn) AppleStyle.TINT_GREEN_BG else AppleStyle.TINT_ORANGE_BG, if (a11yConn) AppleStyle.GREEN_TEXT else AppleStyle.ORANGE_TEXT))
-        bodyText(a11yCard, "作用：①锁屏人脸失败提示触发双摄/定位/录音无声取证发全家；②锁机/防盗态拦截软件关机弹窗、下拉状态栏与偷进设置页（被拦截并自动取证上报）；③装机时90秒权限弹窗自动点「允许」。\n边界：无法拦截长按10秒硬件断电；人脸失败提示文字随ROM不同，需真机实测命中率。", 13f)
+        bodyText(a11yCard, "作用：①锁屏人脸失败提示触发双摄/定位/录音无声取证发全家；②锁机/防盗态拦截软件关机弹窗、下拉状态栏与偷进设置页（被拦截并自动取证上报）；③仅防盗辅助监听，不代点任何权限按钮。\n边界：无法拦截长按10秒硬件断电；人脸失败提示文字随ROM不同，需真机实测命中率。", 13f)
         val aR1 = btnRow(a11yCard)
-        btn(aR1, "一键开启无障碍辅助", AppleStyle.BtnStyle.SUCCESS) {
-            val ok = com.neubofy.veto.family.a11y.FamilyA11yService.trySelfEnableViaSecureSettings(this)
+        btn(aR1, "手动开启无障碍辅助", AppleStyle.BtnStyle.SUCCESS) {
+            val ok = com.neubofy.veto.family.a11y.FamilyA11yService.isEnabledInSettings(this)
             if (ok) {
                 store.putSetting("a11y_desired", "1")
-                toast("已通过安全设置权限直接启用无障碍！请点下方按钮刷新状态。")
+                toast("无障碍已手动开启。")
                 rebuildSettingsPanel()
             } else {
                 val d = AppleStyle.appleDialogBuilder(this)
@@ -1944,9 +1900,8 @@ canvas{width:100%;height:236px;display:block;border:1px solid #E5E5EA;border-rad
                 AppleStyle.styleDialog(d)
             }
         }
-        btn(aR1, "90秒自动允许弹窗", AppleStyle.BtnStyle.PRIMARY) {
-            com.neubofy.veto.family.a11y.FamilyA11yService.armAutoGrantWindow(this, 90)
-            toast("已开启 90 秒装机辅助：系统权限弹窗将自动点「允许/始终允许」")
+        btn(aR1, "手动弹系统权限申请框", AppleStyle.BtnStyle.PRIMARY) {
+            requestAllRuntimePermissions()
         }
         val pdCb = AppleStyle.makeCheckBox(
             this,
@@ -2102,10 +2057,6 @@ canvas{width:100%;height:236px;display:block;border:1px solid #E5E5EA;border-rad
         list.add(Manifest.permission.ANSWER_PHONE_CALLS)
         if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT >= 31) { list.add(Manifest.permission.BLUETOOTH_CONNECT); list.add(Manifest.permission.BLUETOOTH_SCAN) }
-        if (com.neubofy.veto.family.a11y.FamilyA11yService.isConnected) {
-            com.neubofy.veto.family.a11y.FamilyA11yService.armAutoGrantWindow(this, 90)
-            toast("已同步开启90秒无障碍自动允许辅助")
-        }
         runtimePermsLauncher.launch(list.toTypedArray())
     }
 

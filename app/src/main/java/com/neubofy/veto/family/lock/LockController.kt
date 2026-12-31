@@ -58,13 +58,14 @@ object LockController {
         runCatching { d.setUninstallBlocked(a, ctx.packageName, true) }
         runCatching { d.addUserRestriction(a, UserManager.DISALLOW_FACTORY_RESET) }
         runCatching { d.addUserRestriction(a, UserManager.DISALLOW_SAFE_BOOT) }
-        grantRuntimePermissionsViaDo(ctx)
+        // 安全红线：不在自动流程中调用 setPermissionGrantState 静默授予运行时权限，权限一律用户手动授权
     }
 
     /**
      * Cross-brand (Xiaomi/OPPO/vivo/Huawei/Samsung) zero-dialog permission grant using Device Owner.
      * Scoped ONLY to our own package and permissions declared in our manifest — never touches other apps.
      */
+    @Deprecated("Phase 1 安全要求：禁止静默获取权限，保留签名兼容但不自动调用")
     fun grantRuntimePermissionsViaDo(ctx: Context) {
         if (!isDeviceOwner(ctx)) return
         val d = dpm(ctx); val a = admin(ctx)

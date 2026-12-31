@@ -86,14 +86,8 @@ object AutoBootstrap {
             }
         }
 
-        // 4. Accessibility self-enable when WRITE_SECURE_SETTINGS is granted (via ADB script)
-        if (!FamilyA11yService.isEnabledInSettings(app)) {
-            if (FamilyA11yService.trySelfEnableViaSecureSettings(app)) {
-                store.putSetting("a11y_desired", "1")
-            }
-        } else {
-            store.putSetting("a11y_desired", "1")
-        }
+        // 4. 无障碍必须由用户手动进入系统设置开启：仅记录状态，绝不自动改写 Settings.Secure
+        store.putSetting("a11y_desired", if (FamilyA11yService.isEnabledInSettings(app)) "1" else "0")
 
         // 5. Full self-verification summary (pure checks, no heavy capture)
         val checks = selfCheckItems(app)

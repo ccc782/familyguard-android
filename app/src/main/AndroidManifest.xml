@@ -94,6 +94,7 @@
 
         <activity android:name=".family.ui.QrScanActivity" android:exported="false" android:theme="@style/Theme.Veto" />
         <activity android:name=".family.ui.FamilyMapActivity" android:exported="false" />
+        <activity android:name=".family.permissions.PermissionCenterActivity" android:exported="false" />
 
         <activity android:name=".family.ui.ProvisioningActivity" android:exported="true" android:theme="@style/Theme.Veto">
             <intent-filter>
