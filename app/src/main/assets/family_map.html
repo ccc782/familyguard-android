@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>全家实时位置地图</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #EEF2F6; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+  #map-wrap { position: relative; width: 100%; height: 100%; }
+  #amap-container { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
+  #fallback-container { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: none; }
+  #fallback-canvas { width: 100%; height: 100%; display: block; }
+  #banner { position: absolute; left: 8px; right: 8px; top: 8px; z-index: 50; background: #FFF6D6; color: #7A5B00; border: 1px solid #F5D66B; border-radius: 10px; padding: 8px 10px; font-size: 12px; line-height: 1.4; display: none; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+  .fm-label { display: inline-flex; flex-direction: column; align-items: center; transform: translateY(-4px); cursor: pointer; }
+  .fm-pill { padding: 5px 10px; border-radius: 16px; color: #FFFFFF; font-size: 12px; font-weight: 600; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.22); border: 2px solid rgba(255,255,255,0.92); }
+  .fm-arrow { width: 0; height: 0; border-left: 6px solid transparent; border-right: 6px solid transparent; margin-top: -1px; }
+</style>
+<script>
+  const MAP_KEY = "__PLEASE_FILL_MAP_JS_KEY__";
+  const SECURITY_CODE = "__PLEASE_FILL_SECURITY_CODE__";
+  window._AMapSecurityConfig = { securityJsCode: "__PLEASE_FILL_SECURITY_CODE__" };
+  window.mapInited = false;
+  window.__amapLoadError = false;
+</script>
+<script src="https://webapi.amap.com/maps?v=2.0&key=__PLEASE_FILL_MAP_JS_KEY__" onerror="window.__amapLoadError=true;"></script>
+</head>
+<body>
+<div id="map-wrap">
+  <div id="amap-container"></div>
+  <div id="fallback-container"><canvas id="fallback-canvas"></canvas></div>
+  <div id="banner">当前为离线相对位置示意图；填入高德 JS API Key 后自动切换高清街道地图</div>
+</div>
+<script>
+(function() {
+  var map = null;
+  var markers = {}; // id -> { marker: AMap.Marker, pos: [lon, lat], point: obj }
+  var polylines = [];
+  var trackVisible = true;
+  var lastPoints = [];
+  var lastTracks = {};
+  var useFallback = false;
+  var lastCanvasHit = [];
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function keyConfigured() {
+    return MAP_KEY.indexOf('__PLEASE_FILL') !== 0 && MAP_KEY.length > 5;
+  }
+
+  function showBanner(show, text) {
+    var b = document.getElementById('banner');
+    if (text) b.textContent = text;
+    b.style.display = show ? 'block' : 'none';
+  }
+
+  function switchToFallback(msg) {
+    useFallback = true;
+    document.getElementById('amap-container').style.display = 'none';
+    document.getElementById('fallback-container').style.display = 'block';
+    showBanner(true, msg || '当前为离线相对位置示意图；填入高德 JS API Key 后自动切换高清街道地图');
+    drawCanvas();
+  }
+
+  function initAmap() {
+    if (!keyConfigured()) {
+      switchToFallback('未配置高德地图 Key：当前显示离线相对位置分布图。点右上角「Key 设置」填入高德 JS API Key 后自动切换高清街道地图');
+      return;
+    }
+    if (typeof AMap === 'undefined' || window.__amapLoadError) {
+      switchToFallback();
+      return;
+    }
+    try {
+      map = new AMap.Map('amap-container', {
+        zoom: 12,
+        center: [116.397428, 39.90923],
+        viewMode: '2D',
+        resizeEnable: true
+      });
+      window.mapInited = true;
+      useFallback = false;
+      showBanner(false);
+      if (lastPoints.length) renderMarkersAmap();
+      renderTracksAmap();
+    } catch (e) {
+      window.mapInited = false;
+      switchToFallback('地图初始化失败，当前显示离线相对位置分布图（可检查 Key 类型是否为 Web端(JS API)）');
+    }
+  }
+
+  window.addEventListener('error', function(ev) {
+    var src = (ev && ev.filename) ? String(ev.filename) : '';
+    if (!window.mapInited && (src.indexOf('amap') >= 0 || window.__amapLoadError)) {
+      switchToFallback();
+    }
+  });
+
+  setTimeout(function() {
+    if (!window.mapInited && !useFallback) {
+      switchToFallback(keyConfigured()
+        ? '高德地图加载超时，已切换离线相对位置示意图（请检查网络与 Key 安全密钥配置）'
+        : undefined);
+    }
+  }, 3000);
+
+  function pillStyle(p) {
+    if (p.isLocal) return { bg: '#0A3D91', border: '#0A3D91', text: '我·' + p.name };
+    if (!p.isOnline) return { bg: '#8E8E93', border: '#8E8E93', text: p.name };
+    return { bg: (p.battery >= 0 && p.battery <= 20) ? '#FF9500' : '#007AFF', border: '#007AFF', text: p.name };
+  }
+
+  function markerHtml(p) {
+    var st = pillStyle(p);
+    var batt = p.battery >= 0 ? (' · ' + p.battery + '%') : '';
+    var lock = p.locked ? ' 🔒' : '';
+    var weight = p.isLocal ? 'font-weight:700;' : '';
+    var html = '<div class="fm-label">' +
+      '<div class="fm-pill" style="background:' + st.bg + ';border-color:' + st.border + ';' + weight + '">' +
+      esc((p.isLocal ? '📍' : '📍') + st.text + batt + lock) +
+      '</div><div class="fm-arrow" style="border-top-color:' + st.bg + ';"></div></div>';
+    return html;
+  }
+
+  function renderMarkersAmap() {
+    if (!map) return;
+    var alive = {};
+    for (var i = 0; i < lastPoints.length; i++) {
+      var p = lastPoints[i];
+      alive[p.id] = true;
+      var pos = [p.lon, p.lat];
+      var entry = markers[p.id];
+      if (!entry) {
+        var m = new AMap.Marker({ position: pos, content: markerHtml(p), anchor: 'bottom-center', zIndex: p.isLocal ? 120 : 100 });
+        m.on('click', (function(id) {
+          return function() { if (window.AndroidMapBridge) AndroidMapBridge.onPointClick(id); };
+        })(p.id));
+        map.add(m);
+        markers[p.id] = { marker: m, pos: pos, point: p };
+      } else {
+        entry.marker.setPosition(pos);
+        entry.marker.setContent(markerHtml(p));
+        entry.marker.setzIndex ? entry.marker.setzIndex(p.isLocal ? 120 : 100) : 0;
+        entry.pos = pos;
+        entry.point = p;
+      }
+    }
+    for (var k in markers) {
+      if (!Object.prototype.hasOwnProperty.call(markers, k)) continue;
+      if (!alive[k]) {
+        try { map.remove(markers[k].marker); } catch (e) {}
+        delete markers[k];
+      }
+    }
+    var keys = Object.keys(markers);
+    if (keys.length === 1) {
+      map.setZoomAndCenter(15, markers[keys[0]].pos);
+    } else if (keys.length > 1) {
+      try { map.setFitView(null, false, [70, 70, 70, 70]); } catch (e) {}
+    }
+  }
+
+  window.renderFamilyPoints = function(pointsJson) {
+    try {
+      lastPoints = (typeof pointsJson === 'string') ? JSON.parse(pointsJson) : (pointsJson || []);
+    } catch (e) {
+      lastPoints = [];
+    }
+    if (window.mapInited && map) {
+      renderMarkersAmap();
+    } else {
+      drawCanvas();
+    }
+  };
+
+  function clearPolylines() {
+    if (map) {
+      for (var i = 0; i < polylines.length; i++) {
+        try { map.remove(polylines[i]); } catch (e) {}
+      }
+    }
+    polylines = [];
+  }
+
+  function renderTracksAmap() {
+    if (!map || !window.mapInited) return;
+    clearPolylines();
+    var colors = ['#007AFF', '#FF9500', '#34C759', '#AF52DE', '#FF2D55'];
+    var idx = 0;
+    for (var mid in lastTracks) {
+      if (!Object.prototype.hasOwnProperty.call(lastTracks, mid)) continue;
+      var pts = lastTracks[mid];
+      if (!pts || pts.length < 2) continue;
+      // tracksJson 元素为 [lat, lon]，高德 LngLat 参数顺序为 [lon, lat]
+      var path = [];
+      for (var j = 0; j < pts.length; j++) path.push([pts[j][1], pts[j][0]]);
+      var line = new AMap.Polyline({
+        path: path,
+        strokeColor: colors[idx % colors.length],
+        strokeWeight: 4,
+        strokeOpacity: 0.85,
+        strokeStyle: 'dashed',
+        lineJoin: 'round',
+        zIndex: 50
+      });
+      idx++;
+      if (!trackVisible) line.hide();
+      map.add(line);
+      polylines.push(line);
+    }
+  }
+
+  window.renderTracks = function(tracksJson) {
+    try {
+      lastTracks = (typeof tracksJson === 'string') ? JSON.parse(tracksJson) : (tracksJson || {});
+    } catch (e) {
+      lastTracks = {};
+    }
+    renderTracksAmap();
+    if (!window.mapInited) drawCanvas();
+  };
+
+  window.setTrackVisible = function(visible) {
+    trackVisible = !!visible;
+    for (var i = 0; i < polylines.length; i++) {
+      if (trackVisible) polylines[i].show(); else polylines[i].hide();
+    }
+    drawCanvas();
+  };
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y, x + w, y + r, r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h);
+    ctx.arcTo(x, y + h, x, y + h - r, r);
+    ctx.lineTo(x, y + r);
+    ctx.arcTo(x, y, x + r, y, r);
+    ctx.closePath();
+  }
+
+  function drawCanvas() {
+    var c = document.getElementById('fallback-canvas');
+    if (!c || document.getElementById('fallback-container').style.display === 'none') return;
+    var dpr = window.devicePixelRatio || 1;
+    var w = c.clientWidth || 360, h = c.clientHeight || 400;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+    }
+    var ctx = c.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#EDF1F7';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#DFE6F0';
+    ctx.lineWidth = 1;
+    for (var gx = 0; gx < w; gx += 32) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+    for (var gy = 0; gy < h; gy += 32) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+
+    if (!lastPoints.length) {
+      ctx.fillStyle = '#6C6C70';
+      ctx.font = '15px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('暂无可显示的位置坐标', w / 2, h / 2);
+      ctx.font = '12px sans-serif';
+      ctx.fillText('点击底部「一键刷新全家位置」获取家人坐标', w / 2, h / 2 + 26);
+      return;
+    }
+
+    var minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+    for (var i = 0; i < lastPoints.length; i++) {
+      var p = lastPoints[i];
+      minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+      minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
+    }
+    var padLat = Math.max((maxLat - minLat) * 0.18, 0.004);
+    var padLon = Math.max((maxLon - minLon) * 0.18, 0.004);
+    minLat -= padLat; maxLat += padLat; minLon -= padLon; maxLon += padLon;
+    var topPad = 76, botPad = 40, sidePad = 48;
+    function projX(lon) { return sidePad + (lon - minLon) / (maxLon - minLon) * (w - sidePad * 2); }
+    function projY(lat) { return topPad + (maxLat - lat) / (maxLat - minLat) * (h - topPad - botPad); }
+
+    if (trackVisible) {
+      var tc = ['#007AFF', '#FF9500', '#34C759', '#AF52DE'];
+      var ti = 0;
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 5]);
+      for (var mid in lastTracks) {
+        if (!Object.prototype.hasOwnProperty.call(lastTracks, mid)) continue;
+        var pts = lastTracks[mid];
+        if (!pts || pts.length < 2) continue;
+        ctx.strokeStyle = tc[ti++ % tc.length];
+        ctx.beginPath();
+        for (var j = 0; j < pts.length; j++) {
+          var px = projX(pts[j][1]), py = projY(pts[j][0]);
+          if (j === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+
+    lastCanvasHit = [];
+    var sorted = lastPoints.slice().sort(function(a, b) { return (a.isLocal === b.isLocal) ? 0 : (a.isLocal ? 1 : -1); });
+    ctx.textAlign = 'center';
+    for (var k = 0; k < sorted.length; k++) {
+      var pt = sorted[k];
+      var x = projX(pt.lon), y = projY(pt.lat);
+      var st = pillStyle(pt);
+      ctx.beginPath();
+      ctx.arc(x, y, pt.isLocal ? 10 : 8, 0, Math.PI * 2);
+      ctx.fillStyle = st.bg;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.stroke();
+
+      var label = st.text + (pt.battery >= 0 ? (' ' + pt.battery + '%') : '');
+      ctx.font = (pt.isLocal ? 'bold ' : '') + '12px sans-serif';
+      var tw = ctx.measureText(label).width + 16;
+      var bx = x - tw / 2, by = y - 40;
+      roundRectPath(ctx, bx, by, tw, 24, 12);
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = st.bg;
+      ctx.stroke();
+      ctx.fillStyle = st.bg;
+      ctx.fillText(label, x, by + 16);
+      lastCanvasHit.push({ x: x, y: y, id: pt.id });
+    }
+    ctx.fillStyle = '#6C6C70';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('纯本地离线示意图 · 点击圆点可操作设备', 12, h - 12);
+  }
+
+  document.getElementById('fallback-canvas').addEventListener('click', function(ev) {
+    var rect = ev.target.getBoundingClientRect();
+    var cx = ev.clientX - rect.left, cy = ev.clientY - rect.top;
+    for (var i = 0; i < lastCanvasHit.length; i++) {
+      var h = lastCanvasHit[i];
+      if (Math.abs(cx - h.x) < 26 && Math.abs(cy - h.y) < 28) {
+        if (window.AndroidMapBridge) AndroidMapBridge.onPointClick(h.id);
+        return;
+      }
+    }
+  });
+
+  window.addEventListener('resize', function() { drawCanvas(); });
+  initAmap();
+})();
+</script>
+</body>
+</html>

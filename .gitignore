@@ -1,0 +1,22 @@
+# Build outputs & caches
+.gradle/
+.idea/
+**/build/
+build/
+.kotlin/
+captures/
+*.iml
+*.apk
+*.aab
+*.log
+
+# Local machine config & private signing secrets (NEVER commit to public repo)
+local.properties
+*.jks
+*.keystore
+keystore/
+google-services.json
+
+# OS files
+.DS_Store
+Thumbs.db
