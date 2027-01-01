@@ -48,10 +48,15 @@ class FamilySystemReceiver : BroadcastReceiver() {
             "android.intent.action.SIM_STATE_CHANGED" -> {
                 val state = intent.getStringExtra("ss") ?: ""
                 if (state == "ABSENT" || state == "PERM_DISABLED") {
-                    if (store.getSetting("sim_lock_auto", "1") == "1") LockController.engageLock(ctx, silentTrack = true)
                     FamilyLinkService.start(ctx)
-                    if (userUnlocked) {
-                        TriggerCoordinator.get(ctx).firePipeline("sim_removed", "sim_removed_manifest", cooldownSec = 120, force = true, includeAudioSnippet = false)
+                    // 防空卡误锁：从未插过卡且当前所有卡槽都无 SIM 时，ABSENT/PERM_DISABLED 属正常硬件状态不锁机不取证
+                    val stillHasAnySim = try { SimInfoReader.snapshot(ctx).rawSimCount > 0 } catch (_: Exception) { false }
+                    val everHadSim = store.getSetting("sim_ever_present", "0") == "1"
+                    if (stillHasAnySim || everHadSim) {
+                        if (store.getSetting("sim_lock_auto", "1") == "1") LockController.engageLock(ctx, silentTrack = true)
+                        if (userUnlocked) {
+                            TriggerCoordinator.get(ctx).firePipeline("sim_removed", "sim_removed_manifest", cooldownSec = 120, force = true, includeAudioSnippet = false)
+                        }
                     }
                 } else if (state == "READY" || state == "LOADED") {
                     FamilyLinkService.start(ctx)

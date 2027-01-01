@@ -24,6 +24,9 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.neubofy.veto.family.core.FamilyStore
 import com.neubofy.veto.family.lock.LockController
+import com.neubofy.veto.family.recovery.RecoveryManager
+import com.neubofy.veto.family.recovery.RecoveryState
+import kotlin.concurrent.thread
 
 class LockMachineActivity : AppCompatActivity() {
     companion object {
@@ -38,15 +41,22 @@ class LockMachineActivity : AppCompatActivity() {
 
     private lateinit var passInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var sessionText: TextView
+    private lateinit var submitBtn: TextView
+    private var cancelBtn: TextView? = null
+    private lateinit var badgeText: TextView
     private lateinit var msgText: TextView
     private var contactText: TextView? = null
     private var unlockPanel: LinearLayout? = null
+    @Volatile private var submitting = false
+    private var hasSubmitFeedback = false
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val refreshRunner = object : Runnable {
         override fun run() {
             val store = FamilyStore.get(applicationContext)
             if (!store.isLocked) { finishAndRemoveTask(); return }
             lockIntoTask()
+            renderSessionStatus()
             handler.postDelayed(this, 2000)
         }
     }
@@ -72,8 +82,26 @@ class LockMachineActivity : AppCompatActivity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         hideSystemUi()
         buildUi(store)
+        renderSessionStatus()
         registerReceiver(releaseReceiver, IntentFilter(ACTION_RELEASE_LOCK), Context.RECEIVER_NOT_EXPORTED)
         lockIntoTask()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (FamilyStore.get(applicationContext).isLocked) lockIntoTask()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (FamilyStore.get(applicationContext).isLocked) {
+            hideSystemUi()
+            lockIntoTask()
+            renderSessionStatus()
+        } else {
+            finishAndRemoveTask()
+        }
     }
 
     private fun hideSystemUi() {
@@ -106,8 +134,12 @@ class LockMachineActivity : AppCompatActivity() {
         }
 
         // Red translucent status pill
-        val badge = TextView(this).apply {
-            text = "已挂失 · 远程锁定中"
+        badgeText = TextView(this).apply {
+            text = when (LockController.lockCapabilityLevel(this@LockMachineActivity)) {
+                "DO" -> "已挂失 · Device Owner 防拆锁机中"
+                "DA_ONLY" -> "已挂失 · 设备管理员锁屏保护（非 DO，退出本页受系统锁屏保护）"
+                else -> "已挂失 · 未激活设备管理员（锁机防退出能力受限）"
+            }
             setTextColor(Color.parseColor("#FF6961"))
             textSize = 13f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -115,7 +147,7 @@ class LockMachineActivity : AppCompatActivity() {
             background = roundDark(Color.parseColor("#33FF3B30"), 20f)
             setPadding(dp(16), dp(7), dp(16), dp(7))
         }
-        root.addView(badge)
+        root.addView(badgeText)
 
         root.addView(TextView(this).apply {
             text = "本机已丢失"
@@ -213,6 +245,15 @@ class LockMachineActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
+        sessionText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#D1D1D6"))
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2).toFloat(), 1.1f)
+            setPadding(dp(8), 0, dp(8), dp(14))
+        }
+        root.addView(sessionText)
+
         // Apple dark card containing unlock toggle & credential row
         val unlockCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -221,7 +262,7 @@ class LockMachineActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         val togglePanelBtn = TextView(this).apply {
-            text = "家庭成员解锁"
+            text = "专用恢复密码解锁（需家人批准）"
             textSize = 15f
             setTextColor(Color.WHITE)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -246,7 +287,7 @@ class LockMachineActivity : AppCompatActivity() {
             setPadding(0, dp(12), 0, 0)
         }
         passInput = EditText(this).apply {
-            hint = "输入家庭口令"
+            hint = "输入本机专用恢复密码"
             setHintTextColor(Color.parseColor("#8E8E93"))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             imeOptions = EditorInfo.IME_ACTION_DONE
@@ -256,8 +297,8 @@ class LockMachineActivity : AppCompatActivity() {
             textSize = 16f
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
-        val okBtn = TextView(this).apply {
-            text = "解锁"
+        submitBtn = TextView(this).apply {
+            text = "提交解锁申请"
             textSize = 16f
             setTextColor(Color.WHITE)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -266,11 +307,32 @@ class LockMachineActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             background = roundDark(Color.parseColor("#0A84FF"), 12f)
             setPadding(dp(20), dp(12), dp(20), dp(12))
-            setOnClickListener { tryLocalUnlock() }
+            setOnClickListener { submitRecoveryUnlock() }
         }
         panel.addView(passInput)
-        panel.addView(okBtn)
-        passInput.setOnEditorActionListener { _, _, _ -> tryLocalUnlock(); true }
+        panel.addView(submitBtn)
+        passInput.setOnEditorActionListener { _, _, _ -> submitRecoveryUnlock(); true }
+
+        cancelBtn = TextView(this).apply {
+            text = "取消本次申请"
+            textSize = 14f
+            setTextColor(Color.parseColor("#FF9F0A"))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            }
+            background = roundDark(Color.parseColor("#2C2C2E"), 12f)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setOnClickListener {
+                val msg = RecoveryManager.get(applicationContext).cancelPendingRequest()
+                statusText.text = msg
+                statusText.setTextColor(Color.parseColor("#FF9F0A"))
+                hasSubmitFeedback = true
+                renderSessionStatus()
+            }
+        }
+        panel.addView(cancelBtn)
         unlockCard.addView(panel)
         unlockPanel = panel
         root.addView(unlockCard)
@@ -279,34 +341,76 @@ class LockMachineActivity : AppCompatActivity() {
         setContentView(scroll)
     }
 
-    private fun tryLocalUnlock() {
-        val store = FamilyStore.get(applicationContext)
+    private fun submitRecoveryUnlock() {
         val pass = passInput.text.toString()
-        if (pass.isEmpty()) return
-        when (val r = store.verifyPasscodeLocal(pass)) {
-            is com.neubofy.veto.family.core.PasscodeGate.Result.Success -> {
-                LockController.unlock(applicationContext, byLocal = true)
-                finishAndRemoveTask()
-            }
-            is com.neubofy.veto.family.core.PasscodeGate.Result.Frozen -> {
-                statusText.setTextColor(Color.parseColor("#FF6961"))
-                statusText.text = "输入错误次数过多，请 ${r.remainSeconds} 秒后重试"
-            }
-            is com.neubofy.veto.family.core.PasscodeGate.Result.Wrong -> {
-                statusText.setTextColor(Color.parseColor("#FF6961"))
-                statusText.text = "口令错误，连续输错将延长冷却"
-            }
-            else -> {}
+        passInput.setText("")
+        if (submitting) return
+        if (pass.isEmpty()) {
+            statusText.setTextColor(Color.parseColor("#FF9F0A"))
+            statusText.text = "请输入本机专用恢复密码"
+            return
         }
-        passInput.text.clear()
+        submitting = true
+        submitBtn.isEnabled = false
+        submitBtn.alpha = 0.6f
+        // 120k PBKDF2 必须放工作线程，不能阻塞主线程
+        thread(start = true) {
+            val msg = try {
+                RecoveryManager.get(applicationContext).submitRecoveryPassword(pass)
+            } catch (e: Exception) {
+                "提交失败：" + (e.message ?: "未知错误")
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                submitting = false
+                submitBtn.isEnabled = true
+                submitBtn.alpha = 1f
+                hasSubmitFeedback = true
+                statusText.text = msg
+                statusText.setTextColor(Color.parseColor("#D1D1D6"))
+                renderSessionStatus()
+            }
+        }
+    }
+
+    private fun renderSessionStatus() {
+        if (!::sessionText.isInitialized) return
+        val rm = RecoveryManager.get(applicationContext)
+        val s = rm.currentSession()
+        val now = System.currentTimeMillis()
+        cancelBtn?.visibility = if (s.state == RecoveryState.UNLOCK_REQUEST_PENDING) View.VISIBLE else View.GONE
+        sessionText.text = when {
+            !rm.hasRecoveryPassword() -> "本机未设置专用恢复密码，请联系其他家庭成员远程解锁"
+            s.state == RecoveryState.UNLOCK_REQUEST_PENDING -> {
+                val remainSec = maxOf(0L, (s.expiresAtMs - now) / 1000L)
+                val waitedSec = maxOf(0L, (now - s.createdAtMs) / 1000L)
+                "解锁申请等待家人批准中（剩余约 ${remainSec / 60} 分钟，已等待 ${waitedSec} 秒）\n批准进度：需 1 名其他成员批准 · 拒绝成员数：${s.rejections.size} · 剩余约 ${remainSec} 秒"
+            }
+            s.state == RecoveryState.UNLOCK_REQUEST_APPROVED -> "已获 ${s.approvedBy} 批准，正在执行解锁…"
+            s.state == RecoveryState.UNLOCK_EXECUTED -> "解锁已执行"
+            s.state == RecoveryState.RECOVERY_PASSWORD_VERIFIED -> "恢复密码已验证，正在提交解锁申请…"
+            s.lastOutcome == "EXPIRED" -> "解锁申请已超时（未获家人批准），请重新提交或联系家人远程解锁"
+            s.lastOutcome == "CANCELLED" -> "本次解锁申请已取消，可重新提交或联系家人远程解锁"
+            s.lastOutcome == "WRONG_PASSWORD" -> "恢复密码错误，请重新输入"
+            else -> "本机不会自行解锁：输入专用恢复密码仅提交申请，需任一其他家庭成员批准后解锁"
+        }
+        if (!hasSubmitFeedback) {
+            if (!rm.hasRecoveryPassword()) {
+                statusText.text = "未设置本机专用恢复密码，请联系家人远程解锁"
+                statusText.setTextColor(Color.parseColor("#FF9F0A"))
+            } else {
+                statusText.text = "追踪保护运行中 · 专用恢复密码可申请远程解锁"
+            }
+        }
     }
 
     private fun lockIntoTask() {
+        if (!FamilyStore.get(applicationContext).isLocked) return
         try {
             val dpm = getSystemService(DevicePolicyManager::class.java)
-            if (dpm != null && dpm.isLockTaskPermitted(packageName)) {
+            if (LockController.isDeviceOwner(this) || (dpm != null && dpm.isLockTaskPermitted(packageName))) {
                 val am = getSystemService(ActivityManager::class.java)
-                if (am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED) startLockTask()
+                if (am != null && am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_LOCKED) startLockTask()
             }
         } catch (_: Exception) {}
     }
@@ -321,6 +425,8 @@ class LockMachineActivity : AppCompatActivity() {
         msgText.text = store.lockMessage()
         val phones = store.contactPhones()
         contactText?.text = phones.ifBlank { "请立即联系失主归还（酬谢）" }
+        renderSessionStatus()
+        handler.removeCallbacks(refreshRunner)
         handler.post(refreshRunner)
     }
 
@@ -371,6 +477,7 @@ class LockMachineActivity : AppCompatActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (!FamilyStore.get(applicationContext).isLocked) return super.onKeyUp(keyCode, event)
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             keyCode == KeyEvent.KEYCODE_VOLUME_MUTE || keyCode == KeyEvent.KEYCODE_APP_SWITCH
         ) return true

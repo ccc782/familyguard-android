@@ -140,7 +140,6 @@ class FamilyA11yService : AccessibilityService() {
                 A11yRules.Action.BOUNCE_DANGEROUS_SETTINGS -> {
                     // 防盗保护：仅在挂失锁机态按规则拦截偷进设置（日常非锁机 A11yRules 已保证 NONE）
                     performGlobalAction(GLOBAL_ACTION_BACK)
-                    mainHandler.postDelayed({ performGlobalAction(GLOBAL_ACTION_HOME) }, 100L)
                     if (store.isLocked) bringLockFront()
                     scope.launch {
                         try {

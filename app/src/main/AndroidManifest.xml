@@ -86,7 +86,7 @@
             android:name=".family.ui.LockMachineActivity"
             android:exported="false"
             android:launchMode="singleTask"
-            android:taskAffinity=""
+            android:taskAffinity="com.neubofy.veto.locktask"
             android:excludeFromRecents="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"

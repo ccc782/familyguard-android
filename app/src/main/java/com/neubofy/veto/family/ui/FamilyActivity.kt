@@ -45,6 +45,9 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.neubofy.veto.family.core.*
 import com.neubofy.veto.family.lock.LockController
+import com.neubofy.veto.family.net.RelayManager
+import com.neubofy.veto.family.net.RelayUrlRules
+import com.neubofy.veto.family.recovery.RecoveryManager
 import com.neubofy.veto.family.net.NearbyDevice
 import com.neubofy.veto.family.outbound.OutboundNotifiers
 import com.neubofy.veto.family.service.FamilyLinkService
@@ -73,6 +76,8 @@ class FamilyActivity : AppCompatActivity() {
     private lateinit var settingsBox: LinearLayout
     private var wizardContainer: LinearLayout? = null
     private var devicesListBox: LinearLayout? = null
+    private var inboxBox: LinearLayout? = null
+    private var lastInboxSignature = ""
     private var evidenceTitleTv: TextView? = null
     private var evidenceItemsBox: LinearLayout? = null
     private var auditBox: LinearLayout? = null
@@ -103,6 +108,11 @@ class FamilyActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         store = FamilyStore.get(this)
         engine = FamilyEngine.get(this)
+        if (LockPolicyRules.shouldRedirectActivity(store.isLocked, isLockActivity = false)) {
+            LockController.launchLockScreen(this)
+            finish()
+            return
+        }
         FamilyLinkService.start(this)
         LockController.applyBaseAntiTamper(this)
         LockController.applyLockScreenOwnerInfo(this)
@@ -116,15 +126,34 @@ class FamilyActivity : AppCompatActivity() {
         switchTab(0)
         uiHandler.post(refreshLoop)
         handleInviteIntent(intent)
+        handleRecoveryInboxIntent(intent)
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (this::store.isInitialized && LockPolicyRules.shouldRedirectActivity(store.isLocked, isLockActivity = false)) {
+            LockController.launchLockScreen(this)
+            finish()
+            return
+        }
         handleInviteIntent(intent)
+        handleRecoveryInboxIntent(intent)
+    }
+
+    private fun handleRecoveryInboxIntent(intent: android.content.Intent?) {
+        if (intent == null || !this::store.isInitialized || store.isLocked) return
+        val b = intent.getBooleanExtra("open_recovery_inbox", false)
+        val s = try { intent.getStringExtra("open_recovery_inbox") == "1" } catch (_: Exception) { false }
+        if (b || s) {
+            switchTab(0)
+            toast("家人解锁审批卡位于「设备互助」页顶部，可批准或拒绝申请")
+            intent.removeExtra("open_recovery_inbox")
+        }
     }
 
     private fun handleInviteIntent(intent: android.content.Intent?) {
+        if (store.isLocked) return
         val code = intent?.getStringExtra("invite_code")?.trim().orEmpty()
         if (code.isNotEmpty()) {
             val ip = intent?.getStringExtra("invite_ip")?.trim().orEmpty()
@@ -166,6 +195,7 @@ class FamilyActivity : AppCompatActivity() {
             if (this@FamilyActivity::headerSub.isInitialized) {
                 headerSub.text = statusLine()
                 updateHeaderPill()
+            if (currentTab == 0 && inboxBox != null) refreshInboxBox(force = false)
             }
             val now = System.currentTimeMillis()
             if (currentTab == 2 && now - lastFeedRefresh > 8000L) {
@@ -211,7 +241,7 @@ class FamilyActivity : AppCompatActivity() {
         val doStr = if (LockController.isDeviceOwner(this)) "DO已激活" else "DO未激活"
         val ts = engine.tailscaleIp() ?: "无Tailscale"
         val fam = if (store.isInFamily()) store.familyName() else "未加入家庭(本机独立)"
-        return "v1.0.9 | $doStr | 端口 ${engine.serverPort} | $fam"
+        return "v1.1.0 | $doStr | 端口 ${engine.serverPort} | $fam"
     }
 
     private fun updateHeaderPill() {
@@ -692,6 +722,12 @@ class FamilyActivity : AppCompatActivity() {
         val targetBox = devicesListBox ?: return
         targetBox.removeAllViews()
 
+        val inbox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        targetBox.addView(inbox)
+        inboxBox = inbox
+        lastInboxSignature = ""
+        refreshInboxBox(force = true)
+
         // 首页第一张大卡：全家实时总地图（查看家庭所有手机位置）
         val mapCard = card(targetBox)
         titleText(mapCard, "全家实时位置总地图")
@@ -713,7 +749,7 @@ class FamilyActivity : AppCompatActivity() {
 
         val hint = card(targetBox)
         titleText(hint, "互助使用说明", 16f)
-        bodyText(hint, "一旦知道丢失，点「挂失锁机」（无二次确认）后，目标机只有家庭里的人能解开和操控，持机人做任何操作都没用；默认进入静默追踪取证（通报页锁死+默认不响铃，前后拍照、录音、定位持续发回全家）。警报单独按钮开关。拍到的证据同时广播给所有家庭成员。", 12.5f)
+        bodyText(hint, "点「挂失锁机」下发签名锁机指令（120 秒 TTL，需目标在线可达局域网或已配置公网中继）。非设备所有者（非 DO）不能禁止 Home/最近任务，仅系统锁屏与锁机页兜底。解锁须本机恢复密码家人审批或家人远程签名解锁。", 12.5f)
         val btnPair = btnRow(hint)
         btn(btnPair, "去家庭邀请/添加IP", AppleStyle.BtnStyle.TINTED_BLUE) { switchTab(1) }
         btn(btnPair, "跳转权限与DO自检", AppleStyle.BtnStyle.TINTED_BLUE) {
@@ -726,7 +762,7 @@ class FamilyActivity : AppCompatActivity() {
         if (isSelf) p.background = AppleStyle.roundRect(this, AppleStyle.CARD_BG, 16f, AppleStyle.BLUE, 1)
         val now = System.currentTimeMillis()
         val live = store.liveInfo[memberId]
-        val online = isSelf || (live != null && now - live.lastSeenMs < 90_000L)
+        val online = isSelf || (live != null && PresencePolicy.isOnline(now, live.lastSeenMs))
         val lockStr = if (isSelf) (if (store.isLocked) "已锁机·静默追踪中" else "未锁机") else (if (live?.locked == true) "已锁机" else "正常")
 
         val headRow = LinearLayout(this).apply {
@@ -793,11 +829,14 @@ class FamilyActivity : AppCompatActivity() {
                     AppleStyle.styleDialog(d, AppleStyle.RED)
                 }
             } else {
-                val (ok, taskId) = engine.sendCommand(memberId, "lock")
-                toast(if (ok) "锁机指令已立即送达 ($taskId)" else "目标暂时离线，锁机令已进入家庭接力队列，任何联网/碰到成员立即锁死")
+                runIo {
+                    val sent = engine.sendSignedEnvelopeTo(memberId, "lock", emptyMap(), 120L)
+                    if (sent) "锁机指令已进入送达通道（120 秒有效 TTL），目标在线收到后执行（不代表已完成）"
+                    else "锁机未即时直达：目标当前不可 LAN 直连且中继未就绪；已放入局域网接力队列（120 秒内有效，断网不可即时锁机）"
+                }
             }
         }
-        btn(r1, "解锁", AppleStyle.BtnStyle.SUCCESS) { sendPeerOrSelf(memberId, isSelf, "unlock") }
+        btn(r1, "解锁", AppleStyle.BtnStyle.SUCCESS) { if (isSelf) promptSelfUnlockGuide() else sendPeerOrSelf(memberId, false, "unlock") }
         btn(r1, "警报开", AppleStyle.BtnStyle.WARNING) { sendPeerOrSelf(memberId, isSelf, "alarm_on") }
         btn(r1, "警报停", AppleStyle.BtnStyle.NEUTRAL) { sendPeerOrSelf(memberId, isSelf, "alarm_off") }
 
@@ -815,6 +854,82 @@ class FamilyActivity : AppCompatActivity() {
         return p
     }
 
+    private fun refreshInboxBox(force: Boolean) {
+        val box = inboxBox ?: return
+        val items = runCatching { com.neubofy.veto.family.recovery.RecoveryManager.get(this).inboxItems() }.getOrDefault(emptyList())
+        val sig = items.joinToString("|") { it.requestId + ":" + it.expiresAtMs + ":" + it.requesterName }
+        if (!force && sig == lastInboxSignature) return
+        lastInboxSignature = sig
+        box.removeAllViews()
+        if (items.isEmpty()) {
+            box.visibility = View.GONE
+            return
+        }
+        box.visibility = View.VISIBLE
+        val cardBox = card(box)
+        titleText(cardBox, "家人解锁审批（${items.size}）")
+        bodyText(cardBox, "其他家人提交的专用恢复密码解锁申请。请电话核实本人后再批准；本机批准将用你的签名发送解锁指令。", 12.5f)
+        val now = System.currentTimeMillis()
+        for (item in items) {
+            val mins = ((item.expiresAtMs - now).coerceAtLeast(1L) + 59_999L) / 60_000L
+            val tail = item.requestId.takeLast(6)
+            val who = item.requesterName.ifBlank { item.requesterId.take(8) }
+            infoBox(cardBox, "$who 申请解锁 · 单号尾号 $tail\n剩余有效期约 $mins 分钟", 12.5f)
+            val row = btnRow(cardBox)
+            btn(row, "批准解锁", AppleStyle.BtnStyle.SUCCESS) { decideInboxInbox(item.requestId, true) }
+            btn(row, "拒绝", AppleStyle.BtnStyle.NEUTRAL) { decideInboxInbox(item.requestId, false) }
+            wSpace(cardBox)
+        }
+    }
+
+    private fun decideInboxInbox(requestId: String, approve: Boolean) {
+        scope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                runCatching { com.neubofy.veto.family.recovery.RecoveryManager.get(this@FamilyActivity).approveInbox(requestId, approve) }
+                    .getOrElse { "审批发送异常：" + (it.message ?: "未知错误") }
+            }
+            toast(if (msg.isEmpty()) (if (approve) "已发出签名批准，对方在线收到后解锁" else "已发出拒绝意见") else msg)
+            refreshInboxBox(force = true)
+        }
+    }
+
+    private fun promptRecoveryPasswordSetup() {
+        val rm = com.neubofy.veto.family.recovery.RecoveryManager.get(this)
+        val hasOld = rm.hasRecoveryPassword()
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val oldIn: EditText? = if (hasOld) input(wrap, "原恢复密码", password = true) else {
+            bodyText(wrap, "首次设置（8～64 位），仅保存在本机，永不同步", 12.5f)
+            null
+        }
+        val newIn = input(wrap, "新恢复密码（8～64 位）", password = true)
+        val confirmIn = input(wrap, "再次输入新密码确认", password = true)
+        val d = AppleStyle.appleDialogBuilder(this)
+            .setTitle(if (hasOld) "修改本机专用恢复密码" else "设置本机专用恢复密码")
+            .setMessage("仅保存在本机、永不同步；锁机后输入它只会提交申请，需另一家庭成员批准才解锁。")
+            .setView(wrap)
+            .setPositiveButton("保存") { _, _ ->
+                val oldP = oldIn?.text?.toString()
+                val newP = newIn.text.toString()
+                val cfP = confirmIn.text.toString()
+                if (newP != cfP) { toast("两次输入的新恢复密码不一致"); return@setPositiveButton }
+                if (newP.length !in 8..64) { toast("恢复密码长度须为 8～64 位"); return@setPositiveButton }
+                // 120k PBKDF2 放工作线程，避免阻塞主线程
+                Thread {
+                    val err = rm.setRecoveryPassword(oldP, newP)
+                    runOnUiThread {
+                        toast(if (err.isEmpty()) "恢复密码已保存（仅存本机，不会同步）" else err)
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        d.show()
+        AppleStyle.styleDialog(d, AppleStyle.BLUE)
+    }
+
     private fun cachedSelfCoord(key: String): Double? {
         return try {
             val json = EvidenceHub.get(this).lastCachedLocationJson(this) ?: return null
@@ -824,6 +939,11 @@ class FamilyActivity : AppCompatActivity() {
     }
 
     private fun sendLocalAction(action: String, params: Map<String, String> = emptyMap()) {
+        // 本机直解硬编码拒绝：即使其他入口误调 sendLocalAction("unlock") 也绝不执行解锁
+        if (action == "unlock") {
+            toast("本机锁机不能直接自解，请在锁机页输入恢复密码提交审批或由家人远程解锁")
+            return
+        }
         scope.launch {
             toast("正在执行 $action ...")
             val s = withContext(Dispatchers.IO) { engine.runAction(action, params, "local_" + System.currentTimeMillis()) }
@@ -832,11 +952,33 @@ class FamilyActivity : AppCompatActivity() {
     }
 
     private fun sendPeerOrSelf(memberId: String, isSelf: Boolean, action: String, params: Map<String, String> = emptyMap()) {
-        if (isSelf) sendLocalAction(action, params)
-        else {
-            val (ok, taskId) = engine.sendCommand(memberId, action, params)
-            toast(if (ok) "指令 $action 已送达目标 ($taskId)，结果将广播全家" else "指令已入待投递队列，联网后自动送达 ($taskId)")
+        if (isSelf) {
+            sendLocalAction(action, params)
+            return
         }
+        if (action == "unlock") {
+            runIo {
+                val sent = engine.sendSignedEnvelopeTo(memberId, "unlock", emptyMap(), 120L)
+                if (sent) "已发出签名解锁指令（120 秒有效），目标在线收到后解锁，不代表已执行"
+                else "解锁指令未进入直连或中继即时通道（目标离线或中继未配置）；已保留局域网接力队列（120 秒有效）"
+            }
+            return
+        }
+        runIo {
+            val (ok, taskId) = engine.sendCommand(memberId, action, params)
+            if (ok) "指令 $action 已进入送达通道 ($taskId)，结果将广播全家"
+            else "目标暂未即时可达，指令已入局域网接力队列（联网同步后投递，过期作废）：$taskId"
+        }
+    }
+
+    private fun promptSelfUnlockGuide() {
+        val d = AppleStyle.appleDialogBuilder(this)
+            .setTitle("本机不能自行解锁")
+            .setMessage("为防止小偷获取本机后自解，本机锁机态不支持界面直接解锁。\n\n可选方式：\n1) 在锁机页输入本机专用恢复密码，向家人提交解锁申请（10 分钟内有效），由任一其他白名单家人批准；\n2) 请家人在其手机成员卡点击「解锁」远程签名解锁。")
+            .setPositiveButton("知道了", null)
+            .create()
+        d.show()
+        AppleStyle.styleDialog(d, AppleStyle.BLUE)
     }
 
     private fun promptWipe(memberId: String, targetName: String, isSelf: Boolean) {
@@ -1816,6 +1958,7 @@ canvas{width:100%;height:236px;display:block;border:1px solid #E5E5EA;border-rad
         groupHeader(box, "权限与系统防护")
         val c1 = card(box)
         titleText(c1, "① 权限、Device Owner 与保活设置")
+        bodyText(c1, "当前锁机能力：" + LockPolicyRules.labelForLevel(LockController.lockCapabilityLevel(this)), 12.5f)
         btn(btnRow(c1), "九大类权限管理（手动去系统开启）", AppleStyle.BtnStyle.SUCCESS, fullWidth = true) {
             com.neubofy.veto.family.permissions.PermissionCenterActivity.start(this)
         }
@@ -1934,6 +2077,66 @@ canvas{width:100%;height:236px;display:block;border:1px solid #E5E5EA;border-rad
                     store.learnPeerUrls(o.optString("memberId"), listOf(u))
                     "连通成功！对方设备：" + o.optString("deviceName")
                 } else "已添加，但暂时没连上（检查同一Wi-Fi或Tailscale）"
+            }
+        }
+
+        groupHeader(box, "恢复与中继网络")
+        val recCard = card(box)
+        titleText(recCard, "本机专用恢复密码与审批收件箱")
+        bodyText(recCard, "恢复密码仅保存在本机（PBKDF2 120,000 次，永不同步）。锁机后输入正确密码只会向家人提交申请，需另一白名单家人审批才解锁。待审批申请显示在「设备互助」页顶部审批卡。", 12.5f)
+        btn(btnRow(recCard), "设置 / 修改本机恢复密码", AppleStyle.BtnStyle.PRIMARY, fullWidth = true) { promptRecoveryPasswordSetup() }
+
+        val relayCard = card(box)
+        titleText(relayCard, "公网中继（跨网必备）")
+        val relayStatusTv = infoBox(relayCard, "中继状态：" + RelayManager.get(this).statusText(), 12.5f)
+        val relayUrlEt = input(relayCard, "中继 URL（如 https://域名 或 https://IP:端口/前缀）", store.getRelayBaseUrl())
+        val hasRelayToken = store.relayToken().isNotBlank()
+        val relayTokenEt = input(relayCard, if (hasRelayToken) "令牌（已加密保存，留空保持不变）" else "中继令牌（首次必填）", password = true)
+        val relayPinEt = input(relayCard, "证书 SHA-256 pin（可选，64 位十六进制）", store.relayCertSha256())
+        val insecureCb = AppleStyle.makeCheckBox(this, "允许联调明文 HTTP（仅限内网或调试，开启降低安全性）", store.allowInsecureRelayHttp())
+        relayCard.addView(insecureCb)
+        insecureCb.setOnCheckedChangeListener { _, checked ->
+            if (checked) toast("警告：HTTP 明文连接可能被窃听或篡改，正式使用请用 HTTPS 与强令牌")
+        }
+        bodyText(relayCard, "局域网直连优先保留；跨 Wi-Fi/移动数据靠中继主动出站 HTTPS。锁机/解锁指令 120 秒有效，断网时不可保证即时锁机送达。", 12.5f)
+        fun saveRelayConfigFromInputs(): Boolean {
+            val rawUrl = relayUrlEt.text.toString().trim()
+            val pin = relayPinEt.text.toString().trim()
+            val allowHttp = insecureCb.isChecked
+            if (pin.isNotEmpty() && !pin.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+                toast("证书 SHA-256 pin 须为 64 位十六进制或留空")
+                return false
+            }
+            if (rawUrl.isNotEmpty() && RelayUrlRules.normalize(rawUrl, allowHttp) == null) {
+                toast("中继 URL 不合法或明文 HTTP 不被允许（公网请用 HTTPS）")
+                return false
+            }
+            val tokenTrim = relayTokenEt.text.toString().trim()
+            try {
+                store.setRelayConfig(rawUrl, tokenTrim, pin, allowHttp)
+            } catch (e: IllegalArgumentException) {
+                toast("保存失败：" + (e.message ?: "中继地址无效"))
+                return false
+            }
+            RelayManager.get(this).apply {
+                stop()
+                start()
+                kickPoll()
+            }
+            relayStatusTv.text = "中继状态：" + RelayManager.get(this).statusText()
+            return true
+        }
+        btn(btnRow(relayCard), "保存中继配置", AppleStyle.BtnStyle.PRIMARY) {
+            if (saveRelayConfigFromInputs()) toast("中继配置已保存")
+        }
+        btn(btnRow(relayCard), "测试连接", AppleStyle.BtnStyle.TINTED_BLUE) {
+            if (saveRelayConfigFromInputs()) {
+                relayStatusTv.text = "中继状态：正在测试中…"
+                RelayManager.get(this).testConnection { msg ->
+                    runOnUiThread {
+                        relayStatusTv.text = "中继测试：" + msg + "\n" + RelayManager.get(this).statusText()
+                    }
+                }
             }
         }
 

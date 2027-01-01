@@ -175,31 +175,14 @@ object PermissionCatalog {
                 detail = "未识别到需适配的自启动厂商（$mfr），按标准 Android 后台策略运行", requestKind = RequestKind.NONE)
             return PermissionPolicyEngine.aggregateCategory(PermissionCategory.VENDOR_AUTOSTART, listOf(sub))
         }
-        val intents = vendorAutostartIntents(ctx, brand)
-        val hasPage = intents.isNotEmpty()
-        val confirmedAt = confirmedTimestamp(ctx, PermissionCategory.VENDOR_AUTOSTART)
-        // 厂商自启动无公开查询 API：诚实显示“待手动确认”或用户手动确认时间，绝不伪造系统检测结果
-        val st = when {
-            confirmedAt > 0L -> GrantState.MANUAL_CONFIRMED
-            !hasPage -> GrantState.DENIED
-            else -> GrantState.MANUAL_CONFIRM_NEEDED
-        }
-        val detail = when {
-            confirmedAt > 0L -> "用户已确认在厂商自启动页开启（如被系统撤销需重新进入手动开启）"
-            !hasPage -> "未找到厂商自启动设置页，请手动到系统「自启动管理」中允许本应用"
-            else -> "厂商私有开关，系统不提供状态查询接口：请到系统页开启「家庭守护」后点「确认已开启」"
-        }
-        val mainAction = if (st == GrantState.MANUAL_CONFIRMED) RequestKind.NONE else RequestKind.VENDOR_SETTINGS_PAGE
-        val sub = SubPermissionState("autostart", "厂商自启动设置（品牌：$brand）", st, detail = detail,
-            requestKind = mainAction)
-        val confirmSub = SubPermissionState("autostart_confirm", "我已在自启动页开启（点击确认）",
-            if (confirmedAt > 0L) GrantState.MANUAL_CONFIRMED else GrantState.MANUAL_CONFIRM_NEEDED,
-            detail = if (confirmedAt > 0L) "已记录手动确认" else "手动开启后点此记录确认",
-            requestKind = if (confirmedAt > 0L) RequestKind.NONE else RequestKind.MANUAL_CONFIRM_MARK)
-        val agg = PermissionPolicyEngine.aggregateCategory(PermissionCategory.VENDOR_AUTOSTART, listOf(sub, confirmSub))
-        // 主操作按钮在已开启前始终显示“去自启动设置页”
-        val next = if (st != GrantState.MANUAL_CONFIRMED) sub else confirmSub
-        return agg.copy(nextSub = next)
+        val hasPage = vendorAutostartIntents(ctx, brand).isNotEmpty()
+        val agg = manualConfirmCategory(ctx, PermissionCategory.VENDOR_AUTOSTART, "autostart", brand)
+        // 未找到厂商私有页时回退系统应用详情页，仍在 detail 中如实说明
+        return if (!hasPage) agg.copy(subItems = agg.subItems.map { s ->
+            if (s.requestKind == RequestKind.VENDOR_SETTINGS_PAGE) s.copy(
+                detail = s.detail + "（未识别到厂商专属自启动页，将回退系统应用详情页）"
+            ) else s
+        }, nextSub = agg.nextSub) else agg
     }
 
     private fun evaluateMiuiBgPopup(ctx: Context): CategoryPermissionState {
@@ -209,23 +192,86 @@ object PermissionCatalog {
                 detail = "非小米/红米设备（$mfr），此厂商专属权限不适用", requestKind = RequestKind.NONE)
             return PermissionPolicyEngine.aggregateCategory(PermissionCategory.MIUI_BG_POPUP, listOf(sub))
         }
-        val confirmedAt = confirmedTimestamp(ctx, PermissionCategory.MIUI_BG_POPUP)
-        val st = if (confirmedAt > 0L) GrantState.MANUAL_CONFIRMED else GrantState.MANUAL_CONFIRM_NEEDED
-        val sub = SubPermissionState("miui_bg_go", "进入小米权限编辑页开启「后台弹出界面」", st,
-            detail = if (confirmedAt > 0L) "用户已确认开启" else "仅用户手动在小米权限页开启，软件不代点",
-            requestKind = if (st == GrantState.MANUAL_CONFIRMED) RequestKind.NONE else RequestKind.VENDOR_SETTINGS_PAGE)
-        val confirmSub = SubPermissionState("miui_bg_confirm", "我已在小米权限页开启（点击确认）",
-            if (confirmedAt > 0L) GrantState.MANUAL_CONFIRMED else GrantState.MANUAL_CONFIRM_NEEDED,
-            detail = "确认后记录标记", requestKind = if (confirmedAt > 0L) RequestKind.NONE else RequestKind.MANUAL_CONFIRM_MARK)
-        val agg = PermissionPolicyEngine.aggregateCategory(PermissionCategory.MIUI_BG_POPUP, listOf(sub, confirmSub))
-        val next = if (st != GrantState.MANUAL_CONFIRMED) sub else confirmSub
-        return agg.copy(nextSub = next)
+        return manualConfirmCategory(ctx, PermissionCategory.MIUI_BG_POPUP, "miui_bg_go", "xiaomi")
     }
 
-    private fun confirmedTimestamp(ctx: Context, cat: PermissionCategory): Long {
+    /** 第 8/9 类适用时的固定子项：去设置页 + 手动确认（始终显示）+ 重置（仅已确认时显示，不参与未就绪拉低）。 */
+    private fun manualConfirmCategory(
+        ctx: Context,
+        cat: PermissionCategory,
+        subKey: String,
+        brand: String
+    ): CategoryPermissionState {
+        val rec = readManualConfirm(ctx, cat)
+        val confirmed = ManualPermissionRules.isConfirmed(rec)
+        val st = if (confirmed) GrantState.MANUAL_CONFIRMED else GrantState.MANUAL_CONFIRM_NEEDED
+        val fmtFull = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA)
+        val fmtShort = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
+        val sub = SubPermissionState(
+            key = subKey,
+            label = "去系统设置页手动开启",
+            state = st,
+            detail = when {
+                confirmed -> "当前已手动确认开启（品牌：$brand，确认于 ${fmtFull.format(java.util.Date(rec.confirmedAtMs))}，非系统 API 实时检测）"
+                rec.confirmedAtMs > 0L -> "上次确认后再次进入过设置页，系统开关可能有变动，请核对后重新确认"
+                else -> "尚未手动确认开启（品牌：$brand；厂商私有开关无系统查询接口，请开启后点确认）"
+            },
+            requestKind = RequestKind.VENDOR_SETTINGS_PAGE
+        )
+        val confirmDetail = when {
+            confirmed -> "确认于 ${fmtFull.format(java.util.Date(rec.confirmedAtMs))}（非系统 API 实时检测）"
+            rec.confirmedAtMs > 0L && rec.lastVisitedMs > rec.confirmedAtMs ->
+                "曾于 ${fmtShort.format(java.util.Date(rec.lastVisitedMs))} 后再次进入设置页，系统开关可能有变动，请核对后重新确认"
+            else -> "无系统查询 API，请手动开启后点此确认"
+        }
+        val confirmSub = SubPermissionState(
+            key = subKey.removeSuffix("_go") + "_confirm",
+            label = "我确认已开启（手动确认）",
+            state = st,
+            detail = confirmDetail,
+            requestKind = RequestKind.MANUAL_CONFIRM_MARK
+        )
+        val subs = ArrayList<SubPermissionState>()
+        subs.add(sub)
+        subs.add(confirmSub)
+        if (confirmed) {
+            subs.add(SubPermissionState(
+                key = subKey.removeSuffix("_go") + "_reset",
+                label = "未开启 / 重置确认",
+                // state 用 MANUAL_CONFIRMED 避免非阻塞动作按钮把已确认类别拉成 PARTIAL；UI 单独渲染为橙色重置按钮
+                state = GrantState.MANUAL_CONFIRMED,
+                detail = "点击可撤销本次手动确认标记（非系统状态检测）",
+                requestKind = RequestKind.MANUAL_CONFIRM_RESET
+            ))
+        }
+        val agg = PermissionPolicyEngine.aggregateCategory(cat, subs)
+        return agg.copy(nextSub = sub)
+    }
+
+    private fun readManualConfirm(ctx: Context, cat: PermissionCategory): ManualConfirmRecord {
         return try {
-            com.neubofy.veto.family.core.FamilyStore.get(ctx).getSetting(STORE_CONFIRM_PREFIX + cat.name, "0").toLongOrNull() ?: 0L
-        } catch (_: Exception) { 0L }
+            val raw = com.neubofy.veto.family.core.FamilyStore.get(ctx)
+                .getSetting(STORE_CONFIRM_PREFIX + cat.name, "").trim()
+            when {
+                raw.startsWith("{") -> {
+                    val o = org.json.JSONObject(raw)
+                    ManualConfirmRecord(o.optLong("confirmedAtMs", 0L), o.optLong("lastVisitedMs", 0L))
+                }
+                else -> {
+                    val legacy = raw.toLongOrNull() ?: 0L
+                    if (legacy > 0L) ManualConfirmRecord(confirmedAtMs = legacy, lastVisitedMs = 0L) else ManualConfirmRecord()
+                }
+            }
+        } catch (_: Exception) { ManualConfirmRecord() }
+    }
+
+    private fun writeManualConfirm(ctx: Context, cat: PermissionCategory, rec: ManualConfirmRecord) {
+        val json = org.json.JSONObject()
+            .put("confirmedAtMs", rec.confirmedAtMs)
+            .put("lastVisitedMs", rec.lastVisitedMs)
+            .toString()
+        com.neubofy.veto.family.core.FamilyStore.get(ctx)
+            .putSetting(STORE_CONFIRM_PREFIX + cat.name, json)
     }
 
     fun evaluateAll(ctx: Context): List<CategoryPermissionState> {
@@ -257,7 +303,8 @@ object PermissionCatalog {
 
     fun buildSummaryText(ctx: Context): String {
         val all = evaluateAll(ctx)
-        val (ready, total) = PermissionPolicyEngine.computeReadyStats(all)
+        val (sysGranted, manualConfirmed, total) = PermissionPolicyEngine.computeReadyBreakdown(all)
+        val ready = sysGranted + manualConfirmed
         val lines = all.map { c ->
             val icon = when (c.overall) {
                 GrantState.GRANTED -> "✅"
@@ -269,13 +316,13 @@ object PermissionCatalog {
             }
             "${c.category.order}. $icon ${c.category.title}：${c.overall.label}"
         }
-        return "九大类权限检测结果：$ready/$total 类已就绪\n\n" + lines.joinToString("\n") +
-            "\n\n说明：所有权限均由你本人手动在系统页开启；➖ 表示本机版本/品牌无需开启。"
+        return "九大类权限检测结果：$ready/$total 类已就绪（系统检测 $sysGranted + 手动确认 $manualConfirmed）\n\n" + lines.joinToString("\n") +
+            "\n\n说明：第 1～7 类由系统 API 实时检测；第 8/9 类无公开查询 API，仅以手动确认与确认时间为准，再次进入设置页或清除数据后需重新确认。➖ 表示本机版本/品牌无需开启。"
     }
 
     fun markManualConfirmed(ctx: Context, cat: PermissionCategory) {
-        com.neubofy.veto.family.core.FamilyStore.get(ctx)
-            .putSetting(STORE_CONFIRM_PREFIX + cat.name, System.currentTimeMillis().toString())
+        val next = ManualPermissionRules.onConfirmed(readManualConfirm(ctx, cat), System.currentTimeMillis())
+        writeManualConfirm(ctx, cat, next)
     }
 
     private fun vendorAutostartIntents(ctx: Context, brand: String): List<Intent> {
@@ -308,6 +355,7 @@ object PermissionCatalog {
         when (sub.requestKind) {
             RequestKind.NONE -> {}
             RequestKind.MANUAL_CONFIRM_MARK -> markManualConfirmed(activity, category)
+            RequestKind.MANUAL_CONFIRM_RESET -> writeManualConfirm(activity, category, ManualPermissionRules.onReset())
             RequestKind.RUNTIME_PERMISSION -> {
                 if (sub.permissions.isNotEmpty()) {
                     ActivityCompat.requestPermissions(activity, sub.permissions.toTypedArray(), REQUEST_CODE_RUNTIME)
@@ -347,7 +395,17 @@ object PermissionCatalog {
                         break
                     } catch (_: Exception) {}
                 }
-                if (!launched) safeStart(activity, fallback)
+                if (!launched) {
+                    try {
+                        activity.startActivity(fallback)
+                        launched = true
+                    } catch (_: Exception) {}
+                }
+                // 只有 startActivity（含回退）真正成功后才记录访问时间，避免未打开设置页误使已确认失效
+                if (launched) {
+                    val rec = ManualPermissionRules.onVisited(readManualConfirm(activity, category), System.currentTimeMillis())
+                    writeManualConfirm(activity, category, rec)
+                }
             }
             RequestKind.SYSTEM_SETTING -> {
                 val pkgUri = Uri.parse("package:${activity.packageName}")

@@ -14,11 +14,17 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.neubofy.veto.family.core.FamilyStore
+import com.neubofy.veto.family.lock.LockController
 import com.neubofy.veto.family.ui.AppleStyle
 
 class PermissionCenterActivity : Activity() {
 
     companion object {
+        private const val HONEST_BANNER =
+            "第 1～7 类由系统 API 实时检测，系统里撤销后会立即识别；第 8 类厂商自启动与第 9 类小米后台弹出界面系统不提供查询接口，" +
+                "仅以你的手动确认与确认时间为准（不是系统自动检测结果），清除应用数据或再次进入设置页后需重新确认。本软件不自动点击、不虚报系统检测。"
+
         fun start(ctx: android.content.Context) {
             ctx.startActivity(android.content.Intent(ctx, PermissionCenterActivity::class.java))
         }
@@ -39,6 +45,11 @@ class PermissionCenterActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (FamilyStore.get(this).isLocked) {
+            LockController.launchLockScreen(this)
+            finish()
+            return
+        }
         window.statusBarColor = AppleStyle.BG_GROUPED
         window.navigationBarColor = AppleStyle.BG_GROUPED
         window.decorView.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
@@ -83,7 +94,7 @@ class PermissionCenterActivity : Activity() {
             setTextColor(AppleStyle.GREEN_TEXT)
             background = AppleStyle.roundRect(this@PermissionCenterActivity, AppleStyle.TINT_GREEN_BG, 10f)
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            text = "权限全部由你手动在系统弹窗或设置页开启；本页实时检测状态，撤销权限也会立即识别。"
+            text = HONEST_BANNER
         }
         header.addView(bannerText)
 
@@ -114,6 +125,11 @@ class PermissionCenterActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (FamilyStore.get(this).isLocked) {
+            LockController.launchLockScreen(this)
+            finish()
+            return
+        }
         // 从系统设置返回时立即刷新状态
         refreshAll(manualRefresh = false)
         handler.removeCallbacks(pollRunnable)
@@ -137,15 +153,13 @@ class PermissionCenterActivity : Activity() {
             bannerText.text = "状态读取异常：" + (e.message ?: "")
             return
         }
-        val (ready, total) = PermissionPolicyEngine.computeReadyStats(all)
+        val (sysGranted, manualConfirmed, total) = PermissionPolicyEngine.computeReadyBreakdown(all)
+        val ready = sysGranted + manualConfirmed
         val timeStr = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date())
-        summaryText.text = "九大类已就绪：$ready / $total 类  ·  更新时间 $timeStr（返回本页或改设置自动实时刷新）"
-        if (manualRefresh) {
-            bannerText.text = "✅ 已完成实时检测（$timeStr）：$ready/$total 类已就绪；❌ 项可点对应「去开启」手动授权。"
-        } else if (!bannerText.text.startsWith("✅ 已完成")) {
-            bannerText.text = "实时监测中（2.5 秒自动刷新）：$ready/$total 类已就绪。撤销权限会立即显示为未开启。"
-        }
-        val snap = all.joinToString("|") { c -> c.category.name + ":" + c.overall.name + ":" + c.subItems.joinToString(",") { it.key + "=" + it.state.name } }
+        summaryText.text = "九大类已就绪：$ready / $total 类（系统检测 $sysGranted 类 + 手动确认 $manualConfirmed 类） · 更新 $timeStr" +
+            if (manualRefresh) "（刚刚手动刷新）" else "（第 8/9 类为手动确认状态）"
+        bannerText.text = HONEST_BANNER
+        val snap = all.joinToString("|") { c -> c.category.name + ":" + c.overall.name + ":" + c.subItems.joinToString(",") { it.key + "=" + it.state.name + it.requestKind.name + it.detail } }
         if (snap == lastSnapshot) return // 状态未变不重排列表，保持用户当前滚动位置
         lastSnapshot = snap
         renderCategories(all)
@@ -194,6 +208,7 @@ class PermissionCenterActivity : Activity() {
 
             for (sub in catState.subItems) {
                 val subRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, dp(2)) }
+                val isResetRow = sub.requestKind == RequestKind.MANUAL_CONFIRM_RESET
                 val icon = when (sub.state) {
                     GrantState.GRANTED, GrantState.MANUAL_CONFIRMED -> "✅"
                     GrantState.NOT_APPLICABLE -> "➖"
@@ -202,9 +217,9 @@ class PermissionCenterActivity : Activity() {
                     else -> "❌"
                 }
                 val t1 = TextView(this).apply {
-                    text = "$icon ${sub.label} — ${sub.state.label}"
+                    text = if (isResetRow) "↺ ${sub.label}" else "$icon ${sub.label} — ${sub.state.label}"
                     textSize = 14.5f
-                    setTextColor(if (sub.state.countsAsReady) AppleStyle.LABEL else Color.parseColor("#C93400"))
+                    setTextColor(if (isResetRow) AppleStyle.ORANGE_TEXT else if (sub.state.countsAsReady) AppleStyle.LABEL else Color.parseColor("#C93400"))
                 }
                 subRow.addView(t1)
                 if (sub.detail.isNotBlank()) {
@@ -219,15 +234,18 @@ class PermissionCenterActivity : Activity() {
                 card.addView(subRow)
             }
 
-            val next = catState.nextSub
-            if (next != null && next.requestKind != RequestKind.NONE) {
-                val btnLabel = when (next.requestKind) {
-                    RequestKind.MANUAL_CONFIRM_MARK -> "我已在设置中开启，点击确认（${next.label.take(12)}）"
+            for (actionSub in catState.subItems.filter { it.requestKind != RequestKind.NONE }) {
+                val btnLabel = when (actionSub.requestKind) {
+                    RequestKind.VENDOR_SETTINGS_PAGE -> "去系统设置手动开启：${catState.category.title}"
+                    RequestKind.MANUAL_CONFIRM_MARK ->
+                        if (actionSub.state == GrantState.MANUAL_CONFIRMED) "刷新手动确认时间（我已核对已开启）" else "我已在设置中开启，点击确认"
+                    RequestKind.MANUAL_CONFIRM_RESET -> "未开启 / 重置手动确认"
                     RequestKind.DO_GUIDE -> "查看可选 Device Owner 手动激活说明"
-                    RequestKind.RUNTIME_PERMISSION -> "去系统授权（弹原生权限框）：${next.label}"
+                    RequestKind.RUNTIME_PERMISSION -> "去系统授权（弹原生权限框）：${actionSub.label}"
                     RequestKind.A11Y_SETTINGS_MANUAL -> "去系统无障碍设置手动开启"
-                    else -> "去系统设置手动开启：${next.label}"
+                    else -> "去系统设置手动开启：${actionSub.label}"
                 }
+                val btnColor = if (actionSub.requestKind == RequestKind.MANUAL_CONFIRM_RESET) Color.parseColor("#FF9500") else Color.parseColor("#007AFF")
                 val b = TextView(this).apply {
                     text = btnLabel
                     textSize = 14.5f
@@ -235,12 +253,12 @@ class PermissionCenterActivity : Activity() {
                     setTypeface(null, android.graphics.Typeface.BOLD)
                     setTextColor(Color.WHITE)
                     setPadding(dp(8), dp(11), dp(8), dp(11))
-                    background = AppleStyle.roundRect(this@PermissionCenterActivity, Color.parseColor("#007AFF"), 10f)
+                    background = AppleStyle.roundRect(this@PermissionCenterActivity, btnColor, 10f)
                     backgroundTintList = null
                     val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                    lp.topMargin = dp(12)
+                    lp.topMargin = dp(10)
                     layoutParams = lp
-                    setOnClickListener { handleAction(catState.category, next) }
+                    setOnClickListener { handleAction(catState.category, actionSub) }
                 }
                 card.addView(b)
             }
@@ -250,7 +268,7 @@ class PermissionCenterActivity : Activity() {
 
     private fun handleAction(category: PermissionCategory, sub: SubPermissionState) {
         when (sub.requestKind) {
-            RequestKind.MANUAL_CONFIRM_MARK -> {
+            RequestKind.MANUAL_CONFIRM_MARK, RequestKind.MANUAL_CONFIRM_RESET -> {
                 PermissionCatalog.performManualAction(this, category, sub)
                 refreshAll(manualRefresh = false)
             }

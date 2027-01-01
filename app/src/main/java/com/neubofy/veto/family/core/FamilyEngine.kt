@@ -13,6 +13,7 @@ import com.neubofy.veto.family.lock.LockController
 import com.neubofy.veto.family.lock.SirenService
 import com.neubofy.veto.family.net.*
 import com.neubofy.veto.family.outbound.OutboundNotifiers
+import com.neubofy.veto.family.recovery.RecoveryManager
 import com.neubofy.veto.family.triggers.AutoCaller
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -22,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class FamilyEngine private constructor(private val appContext: Context) {
     val store = FamilyStore.get(appContext)
@@ -41,6 +43,9 @@ class FamilyEngine private constructor(private val appContext: Context) {
     private val activeInvites = ConcurrentHashMap<String, Long>() // token -> exp
     private val executedRecent = LinkedHashSet<String>()
     private val outboxLock = Any()
+    private val heartbeatPersistMs = ConcurrentHashMap<String, Long>()
+    private val heartbeatStateTag = ConcurrentHashMap<String, String>()
+    private val heartbeatLock = Any()
 
     init {
         val arrStr = enginePrefs.getString("executed_recent", "[]") ?: "[]"
@@ -48,11 +53,54 @@ class FamilyEngine private constructor(private val appContext: Context) {
             val arr = JSONArray(arrStr)
             for (i in 0 until arr.length()) executedRecent.add(arr.optString(i))
         } catch (_: Exception) {}
+        restoreActiveInvites()
+        wireDependencies()
+    }
+
+    private fun invitesPrefs() = appContext.getSharedPreferences("family_engine_invites", Context.MODE_PRIVATE)
+
+    private fun restoreActiveInvites() {
+        val raw = invitesPrefs().getString("active_invites_json", null) ?: return
+        try {
+            val now = System.currentTimeMillis()
+            val o = JSONObject(raw)
+            o.keys().forEach { k ->
+                val exp = o.optLong(k, 0L)
+                if (exp > now) activeInvites[k] = exp
+            }
+            persistActiveInvites()
+        } catch (_: Exception) {}
+    }
+
+    private fun persistActiveInvites() {
+        val now = System.currentTimeMillis()
+        val expired = activeInvites.filterValues { it <= now }.keys
+        expired.forEach { activeInvites.remove(it) }
+        val o = JSONObject()
+        activeInvites.forEach { (k, v) -> o.put(k, v) }
+        invitesPrefs().edit().putString("active_invites_json", o.toString()).apply()
+    }
+
+    private val relayStartedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 幂等注入恢复发包与中继收包通道；先注入 incomingHandler 再首次 start，避免 handler 未就绪收消息或高频清 401 暂停。 */
+    private fun wireDependencies() {
+        runCatching {
+            RecoveryManager.get(appContext).transport = RecoveryManager.RecoveryTransport { target, action, params, ttl ->
+                runCatching { sendSignedEnvelopeTo(target, action, params, ttl) }.getOrDefault(false)
+            }
+            val relay = RelayManager.get(appContext)
+            relay.incomingHandler = { envIn ->
+                runCatching { acceptAndDispatchEnvelope(envIn) == null }.getOrDefault(false)
+            }
+            if (relayStartedOnce.compareAndSet(false, true)) relay.start()
+        }
     }
 
     @Synchronized
     fun start(): Int {
         try { com.neubofy.veto.family.pair.FaceToFaceManager.ensureStarted(appContext) } catch (_: Exception) {}
+        if (store.isUserUnlockedNow()) wireDependencies()
         if (running && httpServer != null) return serverPort
         LockController.applyBaseAntiTamper(appContext)
         LockController.applyLockScreenOwnerInfo(appContext)
@@ -210,22 +258,129 @@ class FamilyEngine private constructor(private val appContext: Context) {
     private fun handleCommandPost(body: ByteArray): HttpReply {
         return try {
             val o = JSONObject(String(body, Charsets.UTF_8))
-            val envObj = o.optJSONObject("env") ?: o
-            val env = CommandEnvelope.fromJson(envObj)
-            val err = verifyEnvelope(env)
-            if (err != null) {
-                store.audit("cmd_reject", "拒绝远程指令 ${env.action}（原因 $err，来源 ${env.senderId.take(12)}）", env.senderId, store.deviceName())
-                return HttpReply.json(403, "{\"ok\":false,\"error\":${JSONObject.quote(err ?: "reject")}}")
+            val env = CommandEnvelope.fromJson(o.optJSONObject("env") ?: o)
+            val err = acceptAndDispatchEnvelope(env)
+            when {
+                err == null -> HttpReply.json(200, JSONObject().put("ok", true).put("taskId", env.cmdId).put("queued", true).toString())
+                // 重复投递视为成功返回 200，避免发送方误判失败后反复塞入接力队列
+                err == "replay_persisted" -> HttpReply.json(200, JSONObject().put("ok", true).put("duplicate", true).toString())
+                else -> HttpReply.json(403, "{\"ok\":false,\"error\":${JSONObject.quote(err)}}")
             }
-            val senderName = store.activeMembers()[env.senderId]?.deviceName ?: env.senderId.take(10)
-            store.audit("cmd_recv", "收到 ${senderName} 的远程指令：${env.action}", env.senderId, senderName)
-            TaskRegistry.register(env.cmdId)
-            executeEnvelopeAsync(env)
-            HttpReply.json(200, JSONObject().put("ok", true).put("taskId", env.cmdId).put("queued", true).toString())
         } catch (e: Exception) {
             HttpReply.json(400, "{\"ok\":false,\"error\":\"bad_json\"}")
         }
     }
+
+    /**
+     * 统一签名发包：LAN 直连 -> 公网中继持久队列；两者均未即时进入时，非心跳指令再兜底入 LAN 接力 outbox。
+     * 返回 true 仅代表至少进入一个即时通道（LAN 直连 200 或中继入队成功），不代表目标已执行。
+     */
+    fun sendSignedEnvelopeTo(targetId: String, action: String, params: Map<String, String> = emptyMap(), ttlSec: Long = 120L): Boolean {
+        if (targetId.isBlank() || !store.isUserUnlockedNow()) return false
+        val effectiveTtl = if (action == "lock" || action == "unlock") minOf(ttlSec, 120L).coerceAtLeast(1L) else ttlSec.coerceAtLeast(1L)
+        val env = CommandEnvelope.createSigned(
+            store.privateSeed(), store.familyId(), store.myMemberId(), targetId,
+            action, params, ttlSec = effectiveTtl
+        )
+        return dispatchSignedEnvelope(env)
+    }
+
+    private fun dispatchSignedEnvelope(env: CommandEnvelope): Boolean {
+        val lanOk = runCatching { PeerBroadcaster.sendEnvelopeDirect(store, env) }.getOrDefault(false)
+        if (lanOk) return true
+        val relayConfigured = store.getRelayBaseUrl().isNotBlank() && store.relayToken().isNotBlank()
+        val relayOk = if (relayConfigured) {
+            runCatching { RelayManager.get(appContext).enqueueEnvelope(env, listOf(env.targetId)) }.getOrDefault(false)
+        } else false
+        if (relayOk) return true
+        // 心跳绝不塞 LAN outbox，避免离线心跳挤掉锁机/解锁指令；其余指令保留 TTL 内同步接力兜底
+        if (env.action != "peer_heartbeat") {
+            addToOutbox(env)
+            scope.launch { runCatching { runSyncRound(forceUrls = store.urlsForPeer(env.targetId)) } }
+        }
+        return false
+    }
+
+    /**
+     * 统一网络接收入口（LAN /api/v1/command 与中继 incomingHandler 共用）。
+     * 返回 null 表示已接收并分发/消费（含恢复请求类业务忽略的情况）；非 null 为拒绝原因字符串。
+     */
+    fun acceptAndDispatchEnvelope(env: CommandEnvelope): String? {
+        val nowMs = System.currentTimeMillis()
+        val vr = EnvelopeVerifier.verify(
+            env, store.familyId(), store.myMemberId(), store.activePublicKeys(),
+            nowMs = nowMs, allowSyncRelay = false, checkReplay = false
+        )
+        if (vr !is EnvelopeVerifier.Result.Ok) return (vr as EnvelopeVerifier.Result.Reject).reason
+
+        // DP commit 持久重放认领只在此处执行一次，且留存至信封过期后额外 5 分钟（支持最长 24h TTL）
+        val retainUntil = maxOf(nowMs, env.ts + env.ttlSec * 1000L) + 300_000L
+        if (!store.claimCmdOnce(env.senderId, env.cmdId, retainUntil)) return "replay_persisted"
+        if (System.currentTimeMillis() > env.ts + env.ttlSec * 1000L) return "expired"
+
+        return when {
+            env.action == "peer_heartbeat" -> {
+                handlePeerHeartbeat(env)
+                null
+            }
+            env.action in setOf("recovery_unlock_request", "recovery_unlock_approval", "recovery_unlock_reject", "recovery_unlock_cancel") -> {
+                // 红线：按 recovery_* 分流后无论业务返回 true/false 均视为已消费，绝不落入 runAction
+                runCatching { RecoveryManager.get(appContext).handleRecoveryEnvelope(env) }
+                null
+            }
+            env.action == "unlock" -> {
+                if (env.senderId == store.myMemberId()) return "self_network_unlock_forbidden"
+                if (store.activeMembers()[env.senderId] == null) return "sender_not_active"
+                // 网络来源白名单家人 unlock 走专用解锁通道，不经过本机 runAction 直解分支
+                RecoveryManager.get(appContext).onRemoteMemberUnlock(env)
+                null
+            }
+            else -> {
+                val senderName = store.activeMembers()[env.senderId]?.deviceName ?: env.senderId.take(10)
+                store.audit("cmd_recv", "收到 $senderName 的远程指令：${env.action}", env.senderId, senderName)
+                TaskRegistry.register(env.cmdId)
+                executeEnvelopeAsync(env)
+                null
+            }
+        }
+    }
+
+    private fun parseBoolParam(v: String?): Boolean? = when (v?.trim()?.lowercase()) {
+        "1", "true" -> true
+        "0", "false" -> false
+        else -> null
+    }
+
+    private fun handlePeerHeartbeat(env: CommandEnvelope) {
+        val nowMs = System.currentTimeMillis()
+        synchronized(heartbeatLock) {
+            val cur = store.liveInfo[env.senderId] ?: PeerLiveInfo(
+                memberId = env.senderId,
+                deviceName = store.activeMembers()[env.senderId]?.deviceName ?: env.senderId.take(8)
+            )
+            cur.lastSeenMs = nowMs
+            env.params["battery"]?.toIntOrNull()?.let { cur.battery = it }
+            parseBoolParam(env.params["locked"])?.let { cur.locked = it }
+            parseBoolParam(env.params["sirenOn"])?.let { cur.sirenOn = it }
+            parseBoolParam(env.params["guardActive"])?.let { cur.guardActive = it }
+            env.params["lat"]?.toDoubleOrNull()?.let { cur.lat = it }
+            env.params["lon"]?.toDoubleOrNull()?.let { cur.lon = it }
+            env.params["accuracy"]?.toDoubleOrNull()?.let { cur.accuracy = it }
+            cur.offlineAlertSent = false
+            val lastPersist = heartbeatPersistMs[env.senderId] ?: 0L
+            val stateChangedKey = "${cur.locked}|${cur.sirenOn}|${cur.guardActive}"
+            // 内存实时更新每次生效；落盘节流至 15s（locked/siren/guard 状态变化时立即落盘）
+            val stateKeyChanged = heartbeatStateTag[env.senderId] != stateChangedKey
+            if (stateKeyChanged || nowMs - lastPersist >= 15_000L) {
+                heartbeatStateTag[env.senderId] = stateChangedKey
+                heartbeatPersistMs[env.senderId] = nowMs
+                store.updateLiveInfo(cur)
+            } else {
+                store.liveInfo[env.senderId] = cur
+            }
+        }
+    }
+
 
     private fun handleTaskQuery(body: ByteArray): HttpReply {
         return try {
@@ -279,6 +434,7 @@ class FamilyEngine private constructor(private val appContext: Context) {
             store.pubKey(), store.privateSeed(), urls, ttlMs = 10 * 60_000L
         )
         activeInvites[inv.token] = inv.expMs
+        persistActiveInvites()
         return inv
     }
 
@@ -343,6 +499,12 @@ class FamilyEngine private constructor(private val appContext: Context) {
             val proofSig = o.optString("proofSig")
             if (!InvitePayload.verify(inv) || inv.familyId != store.familyId()) {
                 return HttpReply.json(403, "{\"ok\":false,\"error\":\"invite_invalid_or_expired\"}")
+            }
+            // 防自签邀请伪造：必须为本机签发、token 在本机未过期签发记录内；非本机邀请绝不背书签发 MemberRecord
+            if (inv.inviterId != store.myMemberId() || inv.inviterPubB64 != store.pubKey() ||
+                activeInvites[inv.token] != inv.expMs || System.currentTimeMillis() >= inv.expMs
+            ) {
+                return HttpReply.json(403, "{\"ok\":false,\"error\":\"invite_not_issued_by_this_device\"}")
             }
             val expectedProof = "JOINPROOF|${inv.token}|$joinerId|$joinerPub"
             if (!CryptoBox.verifyString(joinerPub, expectedProof, proofSig)) {
@@ -602,20 +764,19 @@ class FamilyEngine private constructor(private val appContext: Context) {
     }
 
     fun sendCommand(targetId: String, action: String, params: Map<String, String> = emptyMap(), ttlSec: Long = 3600L): Pair<Boolean, String> {
+        val effectiveTtl = if (action == "lock" || action == "unlock") minOf(ttlSec, 120L).coerceAtLeast(1L) else ttlSec.coerceAtLeast(1L)
         val env = CommandEnvelope.createSigned(
             store.privateSeed(), store.familyId(), store.myMemberId(), targetId,
-            action, params, ttlSec = ttlSec
+            action, params, ttlSec = effectiveTtl
         )
         if (targetId == store.myMemberId() || targetId == "self") {
+            // 本机直调绝不解锁（解锁只走家人远程签名或恢复密码家人审批）
+            if (action == "unlock") return Pair(false, env.cmdId)
             TaskRegistry.register(env.cmdId)
             executeEnvelopeAsync(env)
             return Pair(true, env.cmdId)
         }
-        // Try immediate direct delivery
-        val ok = PeerBroadcaster.sendEnvelopeDirect(store, env)
-        if (!ok) addToOutbox(env)
-        // Also push command to peers via relayOffers on immediate sync kick
-        scope.launch { runSyncRound(forceUrls = store.allKnownPeerUrls().toList()) }
+        val ok = dispatchSignedEnvelope(env)
         return Pair(ok, env.cmdId)
     }
 
@@ -669,7 +830,7 @@ class FamilyEngine private constructor(private val appContext: Context) {
             val d = JSONObject(env.params["data"] ?: "{}")
             processVerifiedSyncData(env.senderId, d)
 
-            val respData = buildSyncData(peerKnownEvidenceIds = jsonArrayToStringSet(d.optJSONArray("evIds")))
+            val respData = buildSyncData(peerKnownEvidenceIds = jsonArrayToStringSet(d.optJSONArray("evIds")), forPeerId = env.senderId)
             val respEnv = CommandEnvelope.createSigned(
                 store.privateSeed(), store.familyId(), store.myMemberId(), env.senderId,
                 "sync_resp", mapOf("data" to respData.toString()), ttlSec = 300L
@@ -686,14 +847,17 @@ class FamilyEngine private constructor(private val appContext: Context) {
         return s
     }
 
-    private fun buildSyncData(peerKnownEvidenceIds: Set<String> = emptySet()): JSONObject {
+    private fun buildSyncData(peerKnownEvidenceIds: Set<String> = emptySet(), forPeerId: String? = null): JSONObject {
         val lastFix = LocationAndRadio.lastKnownFix(appContext)
         val locObj = if (lastFix != null) JSONObject().put("lat", lastFix.lat).put("lon", lastFix.lon).put("accuracy", lastFix.accuracy).put("timeMs", lastFix.timeMs) else JSONObject()
         val radio = LocationAndRadio.collectRadioWifiJson(appContext)
         val outboxMap = readOutbox()
         val directForPeer = JSONObject()
-        outboxMap.values.forEach { m ->
-            m.values.forEach { env -> directForPeer.put(env.targetId, (directForPeer.optJSONArray(env.targetId) ?: JSONArray()).put(env.toJson())) }
+        // directEnvs 只携带请求方自己的定向信封，避免 params 明文泄露给其他成员
+        if (!forPeerId.isNullOrBlank()) {
+            outboxMap[forPeerId]?.values?.forEach { env ->
+                if (env.targetId == forPeerId) directForPeer.put(forPeerId, (directForPeer.optJSONArray(forPeerId) ?: JSONArray()).put(env.toJson()))
+            }
         }
 
         val allIds = evidence.repo.listManifests(150).map { it.evidenceId }.filter { !peerKnownEvidenceIds.contains(it) }
@@ -737,6 +901,12 @@ class FamilyEngine private constructor(private val appContext: Context) {
             put("pass", JSONObject().put("salt", passMeta.first).put("hash", passMeta.second).put("ts", passMeta.third))
             put("outbox", outboxJsonObj)
             put("directEnvs", directForPeer) // sender will pull arrays for its own memberId key
+            // 中继鉴权随已签名验签同步信封投递，外层再经 AES-GCM（mediaKey）加密
+            val rUrl = store.getRelayBaseUrl()
+            val rTok = store.relayToken()
+            if (rUrl.isNotBlank() && rTok.isNotBlank()) {
+                put("relayAuth", CryptoBox.aesEncrypt(store.mediaKey(), JSONObject().put("url", rUrl).put("token", rTok).put("pin", store.relayCertSha256()).toString().toByteArray(Charsets.UTF_8)))
+            }
             put("executed", JSONArray(executedRecent.toList()))
             put("evIds", evIds)
             put("evPush", pushArr)
@@ -794,6 +964,25 @@ class FamilyEngine private constructor(private val appContext: Context) {
             }
         }
 
+        // 家人同步下发中继配置：仅本机尚未配置中继地址且 AES 解密成功时写入，绝不覆盖用户手动配置
+        if (store.getRelayBaseUrl().isBlank()) {
+            val relayAuth = d.optString("relayAuth", "")
+            if (relayAuth.isNotBlank()) {
+                try {
+                    val mk = store.mediaKey()
+                    if (mk.isNotBlank()) {
+                        val ra = JSONObject(String(CryptoBox.aesDecrypt(mk, relayAuth), Charsets.UTF_8))
+                        val u = ra.optString("url", "")
+                        val t = ra.optString("token", "")
+                        if (u.isNotBlank() && t.isNotBlank()) {
+                            store.setRelayConfig(u, t, ra.optString("pin", ""), false)
+                            RelayManager.get(appContext).start()
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         // Pull direct envelopes addressed to my memberId
         val myId = store.myMemberId()
         val directObj = d.optJSONObject("directEnvs")
@@ -804,7 +993,8 @@ class FamilyEngine private constructor(private val appContext: Context) {
                     try {
                         val env = CommandEnvelope.fromJson(arr.getJSONObject(i))
                         if (env.action == "sync" || env.action == "task_query") continue
-                        if (verifyEnvelope(env) == null) executeEnvelopeAsync(env)
+                        // 统一走 acceptAndDispatchEnvelope（含验签、持久重放认领、TTL 复查与 unlock 分流）
+                        acceptAndDispatchEnvelope(env)
                     } catch (_: Exception) {}
                 }
             }
@@ -853,40 +1043,59 @@ class FamilyEngine private constructor(private val appContext: Context) {
             urls.addAll(store.urlsForPeer(m))
         }
         urls.addAll(store.allKnownPeerUrls())
-        var okCount = 0
-        for (u in urls.distinct().take(30)) {
-            if (ownUrls().contains(u)) continue
-            val peerMid = discoverPeerMemberId(u) ?: continue
-            if (peerMid == store.myMemberId()) continue
-            val d = buildSyncData()
-            val env = CommandEnvelope.createSigned(
-                store.privateSeed(), store.familyId(), store.myMemberId(), peerMid,
-                "sync", mapOf("data" to d.toString()), ttlSec = 120L
-            )
-            val r = PeerClient.post(u, "/api/v1/sync", JSONObject().put("env", env.toJson()).toString().toByteArray(), connectTimeoutMs = 3500, readTimeoutMs = 20000)
-            if (r != null && r.code in 200..299) {
-                try {
-                    val o = JSONObject(String(r.body, Charsets.UTF_8))
-                    if (o.optBoolean("ok") && o.has("env")) {
-                        val respEnv = CommandEnvelope.fromJson(o.getJSONObject("env"))
-                        if (respEnv.targetId == store.myMemberId()) {
-                            val vr = EnvelopeVerifier.verify(respEnv, store.familyId(), store.myMemberId(), store.activePublicKeys())
-                            if (vr is EnvelopeVerifier.Result.Ok) {
-                                processVerifiedSyncData(respEnv.senderId, JSONObject(respEnv.params["data"] ?: "{}"))
-                                okCount++
-                            }
-                        }
+        val targets = urls.distinct().filter { it !in ownUrls() }.take(30)
+        val okCount = AtomicInteger(0)
+        // 小批并发（每批最多 5 个 async）+ 总体 25s 超时，避免 30 个离线地址串行阻塞十分钟
+        withTimeoutOrNull(25_000L) {
+            for (batch in targets.chunked(5)) {
+                val jobs = batch.map { u ->
+                    async(Dispatchers.IO) {
+                        try { okCount.addAndGet(syncOneUrl(u)) } catch (_: Exception) {}
                     }
-                } catch (_: Exception) {}
+                }
+                jobs.forEach { it.join() }
             }
         }
-        return okCount
+        return okCount.get()
+    }
+
+    private suspend fun syncOneUrl(u: String): Int {
+        val peerMid = discoverPeerMemberId(u) ?: return 0
+        if (peerMid == store.myMemberId()) return 0
+        val d = buildSyncData(forPeerId = peerMid)
+        val env = CommandEnvelope.createSigned(
+            store.privateSeed(), store.familyId(), store.myMemberId(), peerMid,
+            "sync", mapOf("data" to d.toString()), ttlSec = 120L
+        )
+        val r = PeerClient.post(u, "/api/v1/sync", JSONObject().put("env", env.toJson()).toString().toByteArray(), connectTimeoutMs = 3500, readTimeoutMs = 20000)
+        if (r != null && r.code in 200..299) {
+            try {
+                val o = JSONObject(String(r.body, Charsets.UTF_8))
+                if (o.optBoolean("ok") && o.has("env")) {
+                    val respEnv = CommandEnvelope.fromJson(o.getJSONObject("env"))
+                    if (respEnv.targetId == store.myMemberId()) {
+                        val vr = EnvelopeVerifier.verify(respEnv, store.familyId(), store.myMemberId(), store.activePublicKeys())
+                        if (vr is EnvelopeVerifier.Result.Ok) {
+                            processVerifiedSyncData(respEnv.senderId, JSONObject(respEnv.params["data"] ?: "{}"))
+                            return 1
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return 0
     }
 
     // ---------------- Action execution ----------------
     fun executeEnvelopeAsync(env: CommandEnvelope) {
         scope.launch {
             try {
+                // 协程排队后执行前再次复查 TTL：过期指令（尤其 lock/unlock）绝不执行
+                if (System.currentTimeMillis() > env.ts + env.ttlSec * 1000L) {
+                    TaskRegistry.addResult(env.cmdId, "message", "指令已过期，未执行")
+                    TaskRegistry.complete(env.cmdId, "expired")
+                    return@launch
+                }
                 val summary = runAction(env.action, env.params, env.cmdId)
                 TaskRegistry.addResult(env.cmdId, "message", summary)
                 TaskRegistry.complete(env.cmdId, "ok")
@@ -923,8 +1132,8 @@ class FamilyEngine private constructor(private val appContext: Context) {
                 "已锁机并启动静默追踪取证：$s"
             }
             "unlock" -> {
-                LockController.unlock(ctx, byLocal = false)
-                "已远程解锁，恢复正常使用"
+                // 本机 UI / 内部 runAction 直解结构性关闭；网络 unlock 由 acceptAndDispatchEnvelope 转 onRemoteMemberUnlock
+                "本机直解已禁用：请由家人远程签名解锁或恢复密码家人审批解锁"
             }
             "alarm_on" -> {
                 LockController.setSiren(ctx, true)

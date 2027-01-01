@@ -1,0 +1,100 @@
+FamilyGuard 公网中继服务端 启动与部署说明
+==========================================
+
+一、服务端是什么、不是什么
+--------------------------
+- 纯 Python 3.10+ 标准库实现，零 pip 第三方依赖（Windows / Linux / 云电脑均可）。
+- 只负责盲转发 AES-GCM 加密后的短控制指令：服务端不持有 mediaKey、私钥或恢复密码，
+  也绝不转发照片/视频等大证据文件（证据文件仍走局域网直连或既有通道）。
+- 投递语义为 at-least-once（至少一次，不 ACK 会重投），客户端按 cmdId 幂等去重。
+
+二、最简单启动（Windows 一键）
+----------------------------
+1. 直接双击 `start_relay.bat`（或运行 `python relay_server.py`）。
+2. 首次运行会自动在同目录生成 `relay_config.json`，并生成高强度随机令牌。
+   控制台会打印一次形如：
+     监听地址: http://0.0.0.0:18770
+     本次随机生成的 Bearer 令牌...: xxxxxxxxxxxx
+   请把这个令牌复制保存好，填入 App 的「中继令牌」。
+3. 以后修改配置直接编辑 `relay_config.json`（修改端口、令牌、证书、prefix 后重启脚本生效）。
+   若配置里 `relay_tokens` 留空，服务端会拒绝启动（也可用环境变量 FG_RELAY_TOKEN 注入令牌）。
+4. 手动指定配置或覆盖参数：
+     python relay_server.py --config relay_config.json --host 0.0.0.0 --port 18770
+   生成新随机令牌命令：
+     python -c "import secrets;print(secrets.token_urlsafe(32))"
+
+三、三种公网部署方式（按推荐顺序）
+--------------------------------
+【方式 A：云电脑/云服务器有公网入站 IP 与开放端口】（最稳定，推荐有公网 IP 时使用）
+  1. 在云服务商控制台「安全组」放行中继端口（默认 TCP 18770）入站规则。
+  2. 在系统防火墙放行端口（管理员 PowerShell）：
+       New-NetFirewallRule -DisplayName "FG-Relay" -Direction Inbound -Protocol TCP -LocalPort 18770 -Action Allow
+     Linux (ufw)：sudo ufw allow 18770/tcp
+  3. 准备受信任的 TLS 证书（如 Let's Encrypt 的 fullchain.pem 与 privkey.pem）。
+     注意客户端「仅 leaf 证书 SHA-256 pin」用的是证书文件 leaf 的 SHA-256 指纹。
+  4. 启动命令（启用 HTTPS）：
+       python relay_server.py --host 0.0.0.0 --port 18770 --cert-file /path/fullchain.pem --key-file /path/privkey.pem
+     或编辑配置文件的 cert_file / key_file 后运行 start_relay.bat。
+  5. 自检：浏览器或命令行访问 https://你的域名:18770/healthz 应返回 {"ok":true,...}。
+  6. 若前置 Nginx 反向代理（Nginx 做 TLS 终结，本服务监听 127.0.0.1:18770 HTTP）：
+     location /fg/ { proxy_pass http://127.0.0.1:18770/; proxy_read_timeout 40s; proxy_http_version 1.1; }
+     注意 /v1/poll 长轮询需把 Nginx proxy_read_timeout 设为 >= 35s；客户端 baseUrl 填 https://域名/fg。
+
+【方式 B：公益云电脑无公网入站端口】（本机 HTTP + Cloudflare Tunnel 出站隧道）
+  很多免费/公益云电脑没有公网入站端口，此时不要监听 0.0.0.0 裸奔 HTTP，而是只监听本机回环：
+  1. 编辑 `relay_config.json`：把 host 改为 "127.0.0.1"，port 保持 18770（cert_file/key_file 留空）。
+  2. 双击 start_relay.bat 启动本机 HTTP 中继（隧道只把 127.0.0.1:18770 暴露出去，不开放本机入站端口）。
+  3. 另开一个窗口运行 Cloudflare Quick Tunnel（出站连接，无需公网 IP）：
+       cloudflared tunnel --url http://127.0.0.1:18770
+  4. 命令输出里会出现一个公网 https 地址，例如：
+       https://xxxx-xxxx-xxxx.trycloudflare.com
+  5. App 里填写：
+       中继 URL：https://xxxx-xxxx-xxxx.trycloudflare.com   （不带末尾斜杠，prefix 留空）
+       中继令牌：relay_config.json 里 relay_tokens 中的随机令牌
+       证书 pin：留空（trycloudflare.com 是正规 CA 证书，走系统信任即可）
+     若配置了 `prefix`（如 "/fg"），中继 URL 则填 https://你的域名/fg。
+
+  安全提醒（明文 HTTP 与嗅探风险）：
+  - `cert_file` 与 `key_file` 必须成对填写，只填其中一个服务端会拒绝启动（防止误把自配 HTTPS 降级成明文 HTTP）。
+  - 若未开启 TLS 且监听地址不是 `127.0.0.1`/`localhost`（如 `0.0.0.0`），启动时会打印明文 HTTP 安全警告：
+    明文 HTTP 下 Bearer 令牌在传输链路上可被嗅探，公网直连务必配置 TLS 证书，或使用 Cloudflare Tunnel / Nginx HTTPS 反代。
+  - 公网前置 Nginx 反代时建议配置 `client_body_timeout 15s;`（限制上传 body 超时防慢速攻击）与限连（limit_conn），
+    并将 `proxy_read_timeout` 设为 >= 40s（大于客户端 25s 长轮询），本机 `relay_server.py` 只监听 `127.0.0.1`。
+  6. 提示：Quick Tunnel 域名在重启 cloudflared 后会变化；长期固定使用建议绑定自有域名 Named Tunnel，
+     或改用方式 A 的固定公网服务器。隧道断开时本机 HTTP 中继本身仍在运行，只是外网暂时够不到。
+
+【方式 C：家庭宽带路由器端口转发】（不推荐作为主力，仅作备用）
+  在路由器把公网 TCP 端口映射到内网电脑 18770，并用 DDNS 域名 + CA 证书 HTTPS。
+  受运营商 CGNAT、动态 IP、上行带宽限制影响较大，稳定性不如方式 A/B。
+
+四、App 里怎么填
+----------------
+- 中继地址 / 中继 URL：
+  直连云服务器：https://你的域名或IP:18770 （若设了 prefix 如 /fg，则填 https://你的域名:18770/fg）
+  Cloudflare Tunnel：https://xxxx.trycloudflare.com
+- 中继令牌：填 relay_config.json 中 relay_tokens 数组里的字符串（去掉引号）。
+- 证书 SHA-256 pin（可选，提高防劫持等级）：
+  自签证书或固定 CA 证书时可填 leaf 证书 DER 的 SHA-256 小写 64 位十六进制（不带冒号）。
+  提取命令：
+    openssl x509 -in fullchain.pem -noout -fingerprint -sha256
+  把输出 `AB:CD:...` 去掉冒号并转成小写即可（注意若 fullchain 含中间证书链，请确认首段为服务器 leaf 证书，
+  或先用 openssl x509 -in server-leaf.pem 单独提取）。
+  公网自签 HTTPS 必须正确配置 pin 或让系统信任证书；公网环境不要开启「允许明文 HTTP」开关。
+  仅在本机/局域网调试（如 127.0.0.1、192.168.x.x）且确有需要时才临时允许 HTTP。
+
+五、健康自检与限流说明
+----------------------
+- GET /healthz 免令牌，返回版本与 tls 布尔值。
+- 每个客户端 IP 令牌桶默认 20 req/s、突发 60；超过返回 429 rate_limited，客户端会自动退避重试。
+- 队列配额默认：单目标 100 条未 ACK 消息、全局 20000 条，满返回 429 queue_full。
+- 在线判定 60 秒：只有成功通过鉴权的 /v1/poll 才刷新自己的在线状态，/v1/presence 只读不刷新。
+
+  诚实边界（务必知悉）
+--------------------
+1. 服务端代码已完成并通过本机标准库单元测试（python -m unittest discover -s relay-server -v 全绿），
+   但目前**尚未部署到你的公网服务器/云电脑**，也**未实际确认你云电脑的公网入站端口是否开放**。
+   部署后请先用 /healthz 和 App 内的「测试连接」实测公网连通性。
+2. 手机端必须联网才能收到即时中继指令：如果手机无 Wi-Fi 且 SIM 无移动数据（或手机完全关机/断网），
+   任何中继都无法把指令实时送达。
+3. 锁机指令等敏感指令设有 TTL（例如锁机指令 TTL 仅 120 秒）：过期指令作废不再执行，防止事后误锁。
+4. 本服务仅中继加密控制指令，不转发大证据文件；恢复密码永远不会经过中继通道传输。

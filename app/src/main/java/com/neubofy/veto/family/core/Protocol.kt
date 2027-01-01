@@ -95,6 +95,9 @@ object EnvelopeVerifier {
         data class Reject(val reason: String) : Result()
     }
 
+    private val cmdIdPattern = Regex("^[A-Za-z0-9_-]{8,64}$")
+    private val noncePattern = Regex("^[A-Za-z0-9_-]{12,64}$")
+
     @Synchronized
     fun verify(
         env: CommandEnvelope,
@@ -102,11 +105,15 @@ object EnvelopeVerifier {
         myMemberId: String,
         activePublicKeysById: Map<String, String>,
         nowMs: Long = System.currentTimeMillis(),
-        allowSyncRelay: Boolean = false
+        allowSyncRelay: Boolean = false,
+        checkReplay: Boolean = true
     ): Result {
         if (env.familyId != myFamilyId) return Result.Reject("family_mismatch")
         val okTarget = env.targetId == myMemberId || (allowSyncRelay && (env.targetId == "*" || env.targetId == "family_broadcast"))
         if (!okTarget) return Result.Reject("wrong_target")
+        if (env.ttlSec !in 1L..86400L) return Result.Reject("invalid_ttl")
+        if (!cmdIdPattern.matches(env.cmdId)) return Result.Reject("invalid_cmd_id")
+        if (!noncePattern.matches(env.nonce)) return Result.Reject("invalid_nonce")
         val pub = activePublicKeysById[env.senderId] ?: return Result.Reject("sender_not_in_whitelist")
         val nowSec = nowMs / 1000L
         val tsSec = env.ts / 1000L
@@ -114,10 +121,12 @@ object EnvelopeVerifier {
         if (ageSec < -120L || ageSec > env.ttlSec) return Result.Reject("expired_or_clock_skew age=${ageSec}s")
         if (!CryptoBox.verifyString(pub, env.canonical(), env.signature)) return Result.Reject("bad_signature")
 
-        val key = env.senderId + ":" + env.cmdId
-        cleanup(nowMs)
-        if (usedCmdIds.containsKey(key)) return Result.Reject("replay_duplicate")
-        usedCmdIds[key] = nowMs
+        if (checkReplay) {
+            val key = env.senderId + ":" + env.cmdId
+            cleanup(nowMs)
+            if (usedCmdIds.containsKey(key)) return Result.Reject("replay_duplicate")
+            usedCmdIds[key] = nowMs
+        }
         return Result.Ok
     }
 

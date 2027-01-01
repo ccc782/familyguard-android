@@ -73,7 +73,7 @@ object FamilyMapModel {
                     lastSeenMs = info.lastSeenMs,
                     accuracy = info.accuracy ?: 0.0,
                     locked = info.locked,
-                    isOnline = nowMs - info.lastSeenMs < 90_000L
+                    isOnline = PresencePolicy.isOnline(nowMs, info.lastSeenMs)
                 )
             )
         }

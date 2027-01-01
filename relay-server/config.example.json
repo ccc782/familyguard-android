@@ -1,0 +1,19 @@
+{
+  "host": "0.0.0.0",
+  "port": 18770,
+  "relay_tokens": [
+    "CHANGE_ME_RANDOM_TOKEN"
+  ],
+  "allowed_family_ids": [],
+  "prefix": "",
+  "cert_file": "",
+  "key_file": "",
+  "db": "data/relay.db",
+  "max_message_enc_chars": 64000,
+  "max_pending_per_target": 100,
+  "max_pending_total": 20000,
+  "online_timeout_ms": 60000,
+  "max_ttl_sec": 3600,
+  "rate_limit_per_sec": 20.0,
+  "rate_limit_burst": 60
+}

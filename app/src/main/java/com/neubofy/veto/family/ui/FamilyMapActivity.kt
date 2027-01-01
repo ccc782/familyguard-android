@@ -28,6 +28,8 @@ import com.neubofy.veto.family.core.FamilyEngine
 import com.neubofy.veto.family.core.FamilyMapModel
 import com.neubofy.veto.family.core.FamilyStore
 import com.neubofy.veto.family.core.MapPoint
+import com.neubofy.veto.family.core.LockPolicyRules
+import com.neubofy.veto.family.lock.LockController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -86,6 +88,11 @@ class FamilyMapActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = FamilyStore.get(this)
+        if (LockPolicyRules.shouldRedirectActivity(store.isLocked, isLockActivity = false)) {
+            LockController.launchLockScreen(this)
+            finish()
+            return
+        }
         engine = FamilyEngine.get(this)
 
         val root = LinearLayout(this).apply {
@@ -173,8 +180,21 @@ class FamilyMapActivity : Activity() {
         loadMapHtml()
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (LockPolicyRules.shouldRedirectActivity(FamilyStore.get(this).isLocked, isLockActivity = false)) {
+            LockController.launchLockScreen(this)
+            finish()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        if (!::store.isInitialized || LockPolicyRules.shouldRedirectActivity(FamilyStore.get(this).isLocked, isLockActivity = false)) {
+            LockController.launchLockScreen(this)
+            finish()
+            return
+        }
         // 进入/回到前台自动拉一次位置，5 秒内节流避免重入
         if (System.currentTimeMillis() - lastRefreshMs >= 5000L) {
             refreshAll(true)

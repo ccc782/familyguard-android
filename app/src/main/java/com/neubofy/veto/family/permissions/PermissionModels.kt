@@ -39,7 +39,17 @@ enum class RequestKind {
     DO_GUIDE,                    // 展示可选 Device Owner 手动 ADB 指引（不自动执行）
     NOTIFY_SETTINGS,             // 跳应用通知设置页（低版本无运行时通知权限时手动开启）
     VENDOR_SETTINGS_PAGE,        // 厂商自启动/权限设置页（用户手动开启）
-    MANUAL_CONFIRM_MARK          // 用户确认已在厂商页开启后，记录手动确认标记
+    MANUAL_CONFIRM_MARK,         // 用户确认已在厂商页开启后，记录手动确认标记
+    MANUAL_CONFIRM_RESET         // 用户反馈实际未开启或主动重置手动确认标记
+}
+
+data class ManualConfirmRecord(val confirmedAtMs: Long = 0L, val lastVisitedMs: Long = 0L)
+
+object ManualPermissionRules {
+    fun onVisited(rec: ManualConfirmRecord, nowMs: Long): ManualConfirmRecord = rec.copy(lastVisitedMs = nowMs)
+    fun onConfirmed(rec: ManualConfirmRecord, nowMs: Long): ManualConfirmRecord = rec.copy(confirmedAtMs = nowMs)
+    fun onReset(): ManualConfirmRecord = ManualConfirmRecord()
+    fun isConfirmed(rec: ManualConfirmRecord): Boolean = rec.confirmedAtMs > 0L && rec.lastVisitedMs <= rec.confirmedAtMs
 }
 
 data class SubPermissionState(
@@ -123,7 +133,9 @@ object PermissionPolicyEngine {
         val overall = when {
             subs.isNotEmpty() && subs.all { it.state == GrantState.NOT_APPLICABLE } -> GrantState.NOT_APPLICABLE
             applicableSubs.isEmpty() -> GrantState.NOT_APPLICABLE
-            applicableSubs.all { it.state.countsAsReady } -> GrantState.GRANTED
+            applicableSubs.all { it.state.countsAsReady } ->
+                if (applicableSubs.any { it.state == GrantState.MANUAL_CONFIRMED }) GrantState.MANUAL_CONFIRMED
+                else GrantState.GRANTED
             applicableSubs.none { it.state.countsAsReady } -> {
                 if (applicableSubs.all { it.state == GrantState.MANUAL_CONFIRM_NEEDED }) GrantState.MANUAL_CONFIRM_NEEDED
                 else GrantState.DENIED
@@ -139,5 +151,13 @@ object PermissionPolicyEngine {
         val applicable = categories.filter { it.overall != GrantState.NOT_APPLICABLE }
         val ready = applicable.count { it.overall.countsAsReady }
         return Pair(ready, applicable.size)
+    }
+
+    /** 返回 Triple(系统实时 GRANTED 数, MANUAL_CONFIRMED 手动确认就绪数, 适用类别总数 T)，满足 S+M<=T。 */
+    fun computeReadyBreakdown(categories: List<CategoryPermissionState>): Triple<Int, Int, Int> {
+        val applicable = categories.filter { it.overall != GrantState.NOT_APPLICABLE }
+        val sysGranted = applicable.count { it.overall == GrantState.GRANTED }
+        val manualConfirmed = applicable.count { it.overall == GrantState.MANUAL_CONFIRMED }
+        return Triple(sysGranted, manualConfirmed, applicable.size)
     }
 }

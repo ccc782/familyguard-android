@@ -3,6 +3,7 @@ package com.neubofy.veto.family.core
 import android.content.Context
 import android.content.SharedPreferences
 import com.neubofy.veto.family.crypto.CryptoBox
+import com.neubofy.veto.family.net.RelayUrlRules
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,12 +30,12 @@ class FamilyStore private constructor(private val appContext: Context) {
     private val dpPrefs: SharedPreferences =
         appContext.createDeviceProtectedStorageContext().getSharedPreferences("family_dp_prefs", Context.MODE_PRIVATE)
 
+    /** 暴露 DP prefs 供中继 Outbox / 恢复密码门读写（JVM 签名 dpPrefs() 与属性 getter getDpPrefs() 不冲突）。 */
+    fun dpPrefs(): SharedPreferences = dpPrefs
+
     private val versionCounter = AtomicLong(System.currentTimeMillis())
     private val wlLock = Any()
-
-    // Replay protection persisted periodically
-    private val seenCmds = LinkedHashSet<String>()
-    private var seenDirty = 0
+    private var replayBookCache: ReplayBook? = null
 
     val liveInfo: MutableMap<String, PeerLiveInfo> = LinkedHashMap()
 
@@ -66,13 +67,6 @@ class FamilyStore private constructor(private val appContext: Context) {
                         lastReportTs = j.optLong("lastReportTs", 0L)
                     )
                 }
-            } catch (_: Exception) {}
-        }
-        val seen = prefs.getString("seen_cmd_ids", null)
-        if (seen != null) {
-            try {
-                val arr = JSONArray(seen)
-                for (i in 0 until arr.length()) seenCmds.add(arr.optString(i))
             } catch (_: Exception) {}
         }
         } catch (_: Exception) {}
@@ -327,14 +321,16 @@ class FamilyStore private constructor(private val appContext: Context) {
     }
 
     fun learnPeerUrls(memberId: String, urls: List<String>) {
-        val clean = urls.mapNotNull { normalizeUrl(it) }.take(8)
+        val clean = urls.mapNotNull { normalizeUrl(it) }
         if (clean.isEmpty() || memberId == myMemberId()) return
         val all = loadPeerUrlsMap()
-        val cur = HashSet(all[memberId] ?: emptyList())
-        val addedNew = clean.filter { !cur.contains(it) }
-        cur.addAll(clean)
-        // Keep only latest 8 urls per peer
-        all[memberId] = ArrayList(cur.take(8))
+        val existing = LinkedHashSet(all[memberId] ?: emptyList())
+        val addedNew = clean.filter { !existing.contains(it) }
+        // 新学到的 URL 放最前并保持 LinkedHashSet 插入序，避免换 Wi-Fi 后新 IP 被 take(8) 随机淘汰
+        val merged = LinkedHashSet<String>()
+        merged.addAll(clean)
+        merged.addAll(existing)
+        all[memberId] = ArrayList(merged.take(8))
         savePeerUrlsMap(all)
         if (addedNew.isNotEmpty()) persistPeerLive()
     }
@@ -362,7 +358,10 @@ class FamilyStore private constructor(private val appContext: Context) {
 
     fun urlsForPeer(memberId: String): List<String> {
         val map = loadPeerUrlsMap()[memberId] ?: emptyList()
-        return (map + manualUrls()).distinct()
+        val ordered = LinkedHashSet<String>()
+        ordered.addAll(map)
+        ordered.addAll(manualUrls())
+        return ordered.toList()
     }
 
     fun allPeerUrlsSnapshot(): Map<String, List<String>> {
@@ -412,18 +411,63 @@ class FamilyStore private constructor(private val appContext: Context) {
     }
 
     // ---- Replay guard ----
+    // 每次认领立即写 DP replay_book_v1 且 commit() 成功才算认领成功，杜绝进程重启后窗口内重放
     @Synchronized
-    fun claimCmdOnce(senderId: String, cmdId: String): Boolean {
-        val key = "$senderId:$cmdId"
-        if (seenCmds.contains(key)) return false
-        seenCmds.add(key)
-        if (++seenDirty >= 20 || seenCmds.size > 5000) {
-            seenDirty = 0
-            val list = seenCmds.toList().takeLast(3000)
-            prefs.edit().putString("seen_cmd_ids", JSONArray(list).toString()).apply()
-        }
-        return true
+    fun claimCmdOnce(senderId: String, cmdId: String, retainUntilMs: Long = 0L): Boolean {
+        val current = replayBookCache ?: loadReplayBook().also { replayBookCache = it }
+        val nowMs = System.currentTimeMillis()
+        val window = if (retainUntilMs > 0L) retainUntilMs else nowMs + 3_600_000L
+        val candidate = ReplayBook(current.snapshot())
+        if (!candidate.claim(senderId, cmdId, window, nowMs)) return false
+        val json = JSONObject()
+        candidate.snapshot().forEach { (k, v) -> json.put(k, v) }
+        val committed = dpPrefs.edit().putString("replay_book_v1", json.toString()).commit()
+        if (committed) replayBookCache = candidate
+        return committed
     }
+
+    private fun loadReplayBook(): ReplayBook {
+        val raw = dpPrefs.getString("replay_book_v1", null) ?: return ReplayBook()
+        return try {
+            val o = JSONObject(raw)
+            val map = HashMap<String, Long>()
+            o.keys().forEach { k -> map[k] = o.optLong(k, 0L) }
+            ReplayBook(map)
+        } catch (_: Exception) {
+            ReplayBook()
+        }
+    }
+
+    // ---- Public relay config (token only in CE Keystore-encrypted, never mirrored to DP) ----
+    fun getRelayBaseUrl(): String = getSetting("relay_url", "")
+
+    fun setRelayConfig(baseUrl: String, token: String, certSha256: String, allowInsecureHttp: Boolean) {
+        val trimmedUrl = baseUrl.trim()
+        val normalizedUrl = if (trimmedUrl.isEmpty()) "" else
+            (RelayUrlRules.normalize(trimmedUrl, allowInsecureHttp)
+                ?: throw IllegalArgumentException("非法的中继服务地址或协议不被允许: $trimmedUrl"))
+        putSetting("relay_url", normalizedUrl)
+        putSetting("relay_cert_sha256", certSha256.trim().lowercase())
+        putSetting("allow_insecure_relay_http", if (allowInsecureHttp) "1" else "0")
+        if (token.trim().isNotEmpty()) {
+            val encrypted = KeystoreBox.encryptB64(token.toByteArray(Charsets.UTF_8))
+            prefs.edit().putString("enc_relay_token", encrypted).commit()
+        }
+    }
+
+    fun relayToken(): String {
+        val enc = prefs.getString("enc_relay_token", "") ?: ""
+        if (enc.isEmpty()) return ""
+        return try {
+            String(KeystoreBox.decryptB64(enc), Charsets.UTF_8)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun relayCertSha256(): String = getSetting("relay_cert_sha256", "")
+
+    fun allowInsecureRelayHttp(): Boolean = getSetting("allow_insecure_relay_http", "0") == "1"
 
     // ---- Audit log (self-signed syncable entries) ----
     data class AuditItem(val id: String, val ts: Long, val actorName: String, val targetName: String, val kind: String, val summary: String) {

@@ -1,5 +1,8 @@
 package com.neubofy.veto.family.lock
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -7,14 +10,34 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.UserManager
 import android.provider.Settings
+import androidx.core.app.NotificationCompat
 import com.neubofy.veto.family.core.FamilyStore
+import com.neubofy.veto.family.core.LockPolicyRules
+import com.neubofy.veto.family.recovery.RecoveryManager
 import com.neubofy.veto.family.ui.LockMachineActivity
 import com.neubofy.veto.receiver.DeviceAdminReceiver
 import kotlinx.coroutines.launch
 
 object LockController {
+    private const val LOCK_FSI_NOTIFICATION_ID = 0xF10C
+    private const val LOCK_FSI_CHANNEL = "lock_screen_alert"
+    private val lockNowHandler = Handler(Looper.getMainLooper())
+    @Volatile private var pendingLockNowRunnable: Runnable? = null
+
+    private fun cancelPendingLockNow() {
+        pendingLockNowRunnable?.let { lockNowHandler.removeCallbacks(it) }
+        pendingLockNowRunnable = null
+    }
+
+    @Volatile var onLockEngagedCallback: (() -> Unit)? = null
+
+    /** DO（Lock Task 防退出）/ DA_ONLY（仅 DA lockNow 系统锁屏兜底）/ NONE（无设备管理锁机能力）。 */
+    fun lockCapabilityLevel(ctx: Context): String = LockPolicyRules.level(isDeviceOwner(ctx), isAdminActive(ctx))
+
     private fun admin(ctx: Context): ComponentName =
         ComponentName(ctx.applicationContext, DeviceAdminReceiver::class.java)
 
@@ -158,16 +181,25 @@ object LockController {
             runCatching { app.packageManager.setComponentEnabledSetting(aliasCn, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, android.content.pm.PackageManager.DONT_KILL_APP) }
             runCatching { d.setLockTaskPackages(a, arrayOf(app.packageName)) }
             runCatching {
-                d.setLockTaskFeatures(
-                    a,
-                    DevicePolicyManager.LOCK_TASK_FEATURE_NONE or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK
-                )
+                d.setLockTaskFeatures(a, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
             }
             runCatching { d.addPersistentPreferredActivity(a, homeIntentFilter, aliasCn) }
         }
         applyLockdownRestrictions(app, true)
         applyLostPhoneIsolation(app, true)
         launchLockScreen(app)
+        if (!isDeviceOwner(app) && isAdminActive(app)) {
+            // 普通 DA 无法禁止 HOME/最近任务，依靠系统 Keyguard 底层 PIN 兜底；
+            // 先 launchLockScreen 再延迟 lockNow，使 showWhenLocked 锁机页覆盖在系统锁屏上层（ROM 时序未经全部真机验证）
+            cancelPendingLockNow()
+            val r = Runnable {
+                if (FamilyStore.get(app).isLocked) runCatching { dpm(app).lockNow() }
+            }
+            pendingLockNowRunnable = r
+            lockNowHandler.postDelayed(r, 600L)
+        }
+        runCatching { RecoveryManager.get(app).onLockEngaged() }
+        runCatching { onLockEngagedCallback?.invoke() }
         // Asynchronously push an immediate location/photo snapshot 1.5s after lock engagement without blocking caller.
         try {
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -206,6 +238,7 @@ object LockController {
 
     fun unlock(ctx: Context, byLocal: Boolean = false): Boolean {
         val app = ctx.applicationContext
+        cancelPendingLockNow()
         val store = FamilyStore.get(app)
         store.isLocked = false
         store.guardActive = false
@@ -220,6 +253,11 @@ object LockController {
             }
             runCatching { d.setLockTaskPackages(a, arrayOf()) }
             runCatching { d.setKeyguardDisabled(a, false) }
+            runCatching { d.setStatusBarDisabled(a, false) }
+        }
+        runCatching {
+            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(LOCK_FSI_NOTIFICATION_ID)
         }
         applyLockdownRestrictions(app, false)
         store.putSetting("prev_keyguard_disabled", "")
@@ -249,7 +287,7 @@ object LockController {
                 if (!d.isLockTaskPermitted(app.packageName)) {
                     d.setLockTaskPackages(a, arrayOf(app.packageName))
                 }
-                d.setLockTaskFeatures(a, DevicePolicyManager.LOCK_TASK_FEATURE_NONE or DevicePolicyManager.LOCK_TASK_FEATURE_BLOCK_ACTIVITY_START_IN_TASK)
+                d.setLockTaskFeatures(a, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
                 d.setStatusBarDisabled(a, true)
             }
             runCatching {
@@ -269,12 +307,48 @@ object LockController {
     }
 
     fun launchLockScreen(ctx: Context) {
+        val app = ctx.applicationContext
         try {
-            val intent = Intent(ctx, LockMachineActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            val intent = Intent(app, LockMachineActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
-            ctx.startActivity(intent)
-        } catch (_: Exception) {}
+            app.startActivity(intent)
+        } catch (e: Exception) {
+            android.util.Log.w("LockController", "launchLockScreen failed: ${e.message}")
+        }
+        postLockFullScreenIntent(app)
+    }
+
+    /** 非 DO 无 Lock Task 防退出，用高优先级全屏通知兜底拉起锁机页；用户撤销通知/FSI 权限时静默降级不崩溃。 */
+    private fun postLockFullScreenIntent(ctx: Context) {
+        runCatching {
+            val app = ctx.applicationContext
+            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(LOCK_FSI_CHANNEL, "锁机防退出提醒", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val pi = PendingIntent.getActivity(
+                app, LOCK_FSI_NOTIFICATION_ID,
+                Intent(app, LockMachineActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = NotificationCompat.Builder(app, LOCK_FSI_CHANNEL)
+                .setSmallIcon(com.neubofy.veto.R.drawable.ic_notifications)
+                .setContentTitle("设备处于挂失锁定状态")
+                .setContentText("点按返回锁机保护页")
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setFullScreenIntent(pi, true)
+                .setContentIntent(pi)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .build()
+            nm.notify(LOCK_FSI_NOTIFICATION_ID, n)
+        }
     }
 
     /** Optional DO config for pre-unlock owner info on standard system lock screen (only when not locked). */

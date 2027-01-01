@@ -138,7 +138,9 @@ object OutboundNotifiers {
             put("sha256Packed", digest)
             put("encrypted", true)
             put("packageIvCipherB64", packed)
-            put("summary", manifestSummary.take(500))
+            // 外层 summary 固定占位防坐标/SSID 元数据泄露，原摘要 AES-GCM 加密后放入 encryptedSummary
+            put("summary", "AES-GCM encrypted family evidence bundle (summary encrypted)")
+            put("encryptedSummary", CryptoBox.aesEncrypt(mKey, manifestSummary.toByteArray(Charsets.UTF_8)))
             put("ts", System.currentTimeMillis())
         }
         val r = PeerClient.post(serverUrl, "/upload", body.toString().toByteArray(), connectTimeoutMs = 6000, readTimeoutMs = 25000)

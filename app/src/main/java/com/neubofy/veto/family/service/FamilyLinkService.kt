@@ -16,6 +16,9 @@ import com.neubofy.veto.family.capture.CaptureEngine
 import com.neubofy.veto.family.core.*
 import com.neubofy.veto.family.lock.LockController
 import com.neubofy.veto.family.lock.SirenService
+import com.neubofy.veto.family.net.RelayManager
+import com.neubofy.veto.family.recovery.RecoveryManager
+import com.neubofy.veto.family.ui.LockMachineActivity
 import com.neubofy.veto.family.triggers.TriggerCoordinator
 import kotlinx.coroutines.*
 import java.io.File
@@ -58,6 +61,8 @@ class FamilyLinkService : LifecycleService() {
     private val svcScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var continuousJob: Job? = null
     private var housekeepingJob: Job? = null
+    private var lockGuardJob: Job? = null
+    private var lastHeartbeatSentMs = 0L
     private var registeredTriggers = false
 
     @Volatile private var componentsInitialized = false
@@ -106,6 +111,18 @@ class FamilyLinkService : LifecycleService() {
             componentsInitialized = true
         }
         try { FamilyEngine.get(this).start() } catch (_: Exception) {}
+        runCatching {
+            RecoveryManager.get(applicationContext).transport = RecoveryManager.RecoveryTransport { target, action, params, ttl ->
+                runCatching { FamilyEngine.get(applicationContext).sendSignedEnvelopeTo(target, action, params, ttl) }.getOrDefault(false)
+            }
+            RecoveryManager.get(applicationContext).restoreAndTick()
+            RelayManager.get(applicationContext).apply {
+                incomingHandler = { env ->
+                    runCatching { FamilyEngine.get(applicationContext).acceptAndDispatchEnvelope(env) == null }.getOrDefault(false)
+                }
+                start()
+            }
+        }
         try { TriggerCoordinator.get(this).attach(); registeredTriggers = true } catch (_: Exception) {}
         try { checkPreviousBootIntegrity() } catch (_: Exception) {}
         try { startHousekeepingLoops() } catch (_: Exception) {}
@@ -128,9 +145,14 @@ class FamilyLinkService : LifecycleService() {
         })
     }
 
+    private fun notificationIntent(): Intent {
+        val target = if (FamilyStore.get(this).isLocked) LockMachineActivity::class.java else com.neubofy.veto.family.ui.FamilyActivity::class.java
+        return Intent(this, target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+
     private fun baseNotification(): Notification {
         val pi = PendingIntent.getActivity(
-            this, 0, Intent(this, com.neubofy.veto.family.ui.FamilyActivity::class.java),
+            this, 0, notificationIntent(),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CH_ID)
@@ -200,6 +222,7 @@ class FamilyLinkService : LifecycleService() {
 
     override fun onDestroy() {
         housekeepingJob?.cancel()
+        lockGuardJob?.cancel()
         continuousJob?.cancel()
         if (unlockReceiverRegistered) { try { unregisterReceiver(unlockReceiver) } catch (_: Exception) {}; unlockReceiverRegistered = false }
         if (registeredTriggers && componentsInitialized) { try { TriggerCoordinator.get(this).detach() } catch (_: Exception) {} }
@@ -235,6 +258,20 @@ class FamilyLinkService : LifecycleService() {
     } catch (_: Exception) { "unknown_boot" }
 
     private fun startHousekeepingLoops() {
+        // 锁机 3s 轻量巡检：锁机中强制重拉策略，并驱动恢复申请重播/超时收敛
+        lockGuardJob = svcScope.launch {
+            val store = FamilyStore.get(applicationContext)
+            var lockTick = 0
+            while (isActive) {
+                try {
+                    if (store.isLocked) LockController.enforceLockPolicies(applicationContext)
+                    if (lockTick % 2 == 0) RecoveryManager.get(applicationContext).restoreAndTick()
+                    lockTick++
+                } catch (_: Exception) {}
+                delay(3_000L)
+            }
+        }
+
         // Lock watchdog + guard continuous capture / location tracking
         housekeepingJob = svcScope.launch {
             val store = FamilyStore.get(applicationContext)
@@ -271,6 +308,13 @@ class FamilyLinkService : LifecycleService() {
                         // Daily doctor & weekly drill timestamps
                         checkDoctorAndDrill()
                     }
+                    RecoveryManager.get(applicationContext).restoreAndTick()
+                    val hbNow = System.currentTimeMillis()
+                    val hbInterval = if (store.isLocked || store.guardActive) 15_000L else 30_000L
+                    if (hbNow - lastHeartbeatSentMs >= hbInterval) {
+                        lastHeartbeatSentMs = hbNow
+                        sendHeartbeatFanout(store)
+                    }
                     tick++
                 } catch (_: Exception) {}
                 delay(15_000L)
@@ -298,6 +342,28 @@ class FamilyLinkService : LifecycleService() {
                 )
             } catch (_: Exception) {}
             TriggerCoordinator.get(applicationContext).firePipeline("audio_silenced", "audio_silenced", cooldownSec = 45, includeAudioSnippet = false)
+        }
+    }
+
+    private fun sendHeartbeatFanout(store: FamilyStore) {
+        svcScope.launch {
+            try {
+                val params = LinkedHashMap<String, String>()
+                params["battery"] = com.neubofy.veto.utils.Utils.getBatteryLevel(applicationContext).toString()
+                params["locked"] = if (store.isLocked) "1" else "0"
+                params["sirenOn"] = if (store.isSirenOn) "1" else "0"
+                params["guardActive"] = if (store.guardActive) "1" else "0"
+                val fix = LocationAndRadio.lastKnownFix(applicationContext)
+                if (fix != null) {
+                    params["lat"] = fix.lat.toString()
+                    params["lon"] = fix.lon.toString()
+                    params["accuracy"] = fix.accuracy.toString()
+                }
+                val targets = store.activeMembers().keys.filter { it != store.myMemberId() }
+                for (mid in targets) {
+                    runCatching { FamilyEngine.get(applicationContext).sendSignedEnvelopeTo(mid, "peer_heartbeat", params, 60L) }
+                }
+            } catch (_: Exception) {}
         }
     }
 
@@ -382,7 +448,7 @@ class FamilyLinkService : LifecycleService() {
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(NotificationChannel("family_alerts", "家庭防盗告警", NotificationManager.IMPORTANCE_HIGH))
-            val pi = PendingIntent.getActivity(this, System.currentTimeMillis().toInt(), Intent(this, com.neubofy.veto.family.ui.FamilyActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val pi = PendingIntent.getActivity(this, System.currentTimeMillis().toInt(), notificationIntent(), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             nm.notify(System.currentTimeMillis().toInt(), NotificationCompat.Builder(this, "family_alerts")
                 .setSmallIcon(R.drawable.ic_notifications).setContentTitle(title).setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setContentIntent(pi).setAutoCancel(true).build())
@@ -397,7 +463,15 @@ class FamilyLinkService : LifecycleService() {
                     ctx, 9911, Intent(ctx, FamilyLinkService::class.java).setAction(ACTION_START),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + delayMs, pi)
+                val triggerAt = System.currentTimeMillis() + delayMs
+                // API 31+ 未授予精确闹钟权限时降级 setAndAllowWhileIdle，防 SecurityException 导致完全拉活失效
+                val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+                if (canExact) {
+                    try { am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi) }
+                    catch (_: Exception) { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi) }
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                }
             } catch (_: Exception) {}
         }
     }

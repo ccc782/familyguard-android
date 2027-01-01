@@ -20,3 +20,8 @@ google-services.json
 # OS files
 .DS_Store
 Thumbs.db
+
+relay-server/data/
+relay-server/relay_config.json
+relay-server/__pycache__/
+*.pyc

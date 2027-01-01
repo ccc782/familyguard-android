@@ -1,0 +1,6 @@
+# Copy this file to local.properties and fill in your own Android SDK path and release keystore info.
+sdk.dir=C:////Users////YOUR_NAME////AppData////Local////Android////Sdk
+keystore.file=C:////path////to////family-release.jks
+keystore.password=YOUR_STORE_PASSWORD
+key.alias=familyguard
+key.password=YOUR_KEY_PASSWORD

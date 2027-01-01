@@ -26,6 +26,7 @@ import com.neubofy.veto.family.capture.CaptureEngine
 import com.neubofy.veto.family.core.*
 import com.neubofy.veto.family.lock.LockController
 import com.neubofy.veto.family.net.PeerClient
+import com.neubofy.veto.family.net.RelayManager
 import com.neubofy.veto.family.service.FamilyLinkService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -140,8 +141,11 @@ class TriggerCoordinator private constructor(private val appContext: Context) {
         // Screen wake on lockscreen = unlock attempt in guard/locked state
         registerReceiverSafe(object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (intent.action == Intent.ACTION_SCREEN_ON && (store.isLocked || store.guardActive)) {
-                    firePipeline("screen_unlock_try", "screen_try", cooldownSec = 45, includeAudioSnippet = false)
+                if (intent.action == Intent.ACTION_SCREEN_ON) {
+                    if (store.isLocked) runCatching { LockController.enforceLockPolicies(appContext) }
+                    if (store.isLocked || store.guardActive) {
+                        firePipeline("screen_unlock_try", "screen_try", cooldownSec = 45, includeAudioSnippet = false)
+                    }
                 }
             }
         }, IntentFilter(Intent.ACTION_SCREEN_ON))
@@ -222,7 +226,10 @@ class TriggerCoordinator private constructor(private val appContext: Context) {
     private fun registerNetworkWatcher() {
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { scheduleNetworkEval() }
+            override fun onAvailable(network: Network) {
+                runCatching { RelayManager.get(appContext).onNetworkAvailable() }
+                scheduleNetworkEval()
+            }
             override fun onLost(network: Network) {
                 wasOffline = true
                 scheduleNetworkEval()
