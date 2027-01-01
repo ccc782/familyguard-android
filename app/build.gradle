@@ -31,8 +31,8 @@ android {
         applicationId "com.neubofy.veto"
         minSdkVersion 24
         targetSdkVersion 36
-        versionCode 110
-        versionName "1.1.0"
+        versionCode 111
+        versionName "1.2.0"
         multiDexEnabled true
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
@@ -146,6 +146,18 @@ dependencies {
     // com.google.crypto.tink uses javax.annotation.concurrent.GuardedBy
     // Without this dependency providing GuardedBy, R8 complains when minifying.
     implementation 'com.github.spotbugs:spotbugs-annotations:4.9.8'
+
+    // Tink（Apache-2.0, Google LLC）：证据包二次加密 + HKDF 用途隔离派生，
+    // 不替换既有 Ed25519 身份签名与 AES-256-GCM mediaKey 体系（协议兼容红线）。
+    implementation 'com.google.crypto.tink:tink-android:1.17.0'
+
+    // SQLCipher（Zetetic, BSD-style）：本地安全事件/定位历史/证据元数据加密库。
+    // 库口令由 Keystore 保护的 mediaKey 经 HKDF 派生，绝不落盘明文。
+    implementation 'net.zetetic:sqlcipher-android:4.7.0'
+    // SQLCipher 4.7.0 的 SQLiteDatabase 实现 SupportSQLiteDatabase，该接口由 androidx.sqlite 提供；
+    // 上游 POM 只声明 runtime scope，编译期必须显式引入，否则 Kotlin 报 Cannot access supertype。
+    implementation 'androidx.sqlite:sqlite:2.2.0'
+
 
     // Firebase
 

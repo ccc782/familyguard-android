@@ -74,6 +74,10 @@ class EvidenceHub private constructor(private val appContext: Context) {
         appContext.getSharedPreferences("family_dp_loc", Context.MODE_PRIVATE).edit()
             .putString("last_lat", f.lat.toString()).putString("last_lon", f.lon.toString())
             .putString("last_acc", f.accuracy.toString()).putLong("last_ts", f.timeMs).apply()
+        // 定位历史写入 SQLCipher 加密库，供找回后核对轨迹（明文 prefs 只保留最后一次）
+        runCatching {
+            SecureEventStore.recordLocation(appContext, f.lat, f.lon, f.accuracy.toFloat(), "fix")
+        }
     }
 
     fun lastCachedLocationJson(ctx: Context): String? {

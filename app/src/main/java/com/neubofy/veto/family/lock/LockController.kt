@@ -17,6 +17,7 @@ import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.neubofy.veto.family.core.FamilyStore
 import com.neubofy.veto.family.core.LockPolicyRules
+import com.neubofy.veto.family.core.LockTaskPolicy
 import com.neubofy.veto.family.recovery.RecoveryManager
 import com.neubofy.veto.family.ui.LockMachineActivity
 import com.neubofy.veto.receiver.DeviceAdminReceiver
@@ -51,6 +52,29 @@ object LockController {
     fun isAdminActive(ctx: Context): Boolean = try {
         dpm(ctx).isAdminActive(admin(ctx))
     } catch (_: Exception) { false }
+
+    /**
+     * 已安装的紧急拨号器包名。
+     * Lock Task 下只有白名单包能启动，不把这些包加入白名单等于变相关闭紧急呼叫，
+     * 因此锁机必须保留救援入口（FreeKiosk MIT 实现同款策略）。
+     */
+    private fun emergencyDialerPackages(ctx: Context): List<String> =
+        LockTaskPolicy.EMERGENCY_DIALER_CANDIDATES.filter { pkg ->
+            runCatching { ctx.packageManager.getPackageInfo(pkg, 0) }.isSuccess
+        }
+
+    /** Lock Task 白名单：本包在前，其后是真实存在的紧急拨号器。 */
+    private fun lockTaskWhitelist(ctx: Context): Array<String> =
+        LockTaskPolicy.whitelist(ctx.packageName, emergencyDialerPackages(ctx)).toTypedArray()
+
+    /** Lock Task 特性位：屏蔽电源菜单/HOME/通知/系统信息；API 28 以下返回 0 表示不调用该 API。 */
+    private fun lockTaskFeatures(ctx: Context): Int = LockTaskPolicy.featureFlags(
+        sdk = Build.VERSION.SDK_INT,
+        blockPowerMenu = true,
+        allowKeyguard = false,
+        allowNotifications = false,
+        allowSystemInfo = false
+    )
 
     /**
      * Ensure master location switch is ON. Uses DO setLocationEnabled when DO; otherwise uses WRITE_SECURE_SETTINGS
@@ -179,9 +203,10 @@ object LockController {
             val lockHome = ComponentName(app, LockMachineActivity::class.java) // alias name set below
             val aliasCn = ComponentName(app.packageName, app.packageName + ".family.ui.LockHomeAlias")
             runCatching { app.packageManager.setComponentEnabledSetting(aliasCn, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, android.content.pm.PackageManager.DONT_KILL_APP) }
-            runCatching { d.setLockTaskPackages(a, arrayOf(app.packageName)) }
-            runCatching {
-                d.setLockTaskFeatures(a, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
+            runCatching { d.setLockTaskPackages(a, lockTaskWhitelist(app)) }
+            // setLockTaskFeatures 自 API 28 起才有，低版本调用会 NoSuchMethodError（FreeKiosk 已踩坑）
+            if (Build.VERSION.SDK_INT >= LockTaskPolicy.MIN_SDK_LOCK_TASK_FEATURES) {
+                runCatching { d.setLockTaskFeatures(a, lockTaskFeatures(app)) }
             }
             runCatching { d.addPersistentPreferredActivity(a, homeIntentFilter, aliasCn) }
         }
@@ -285,9 +310,11 @@ object LockController {
             runCatching { d.setKeyguardDisabled(a, true) }
             runCatching {
                 if (!d.isLockTaskPermitted(app.packageName)) {
-                    d.setLockTaskPackages(a, arrayOf(app.packageName))
+                    d.setLockTaskPackages(a, lockTaskWhitelist(app))
                 }
-                d.setLockTaskFeatures(a, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
+                if (Build.VERSION.SDK_INT >= LockTaskPolicy.MIN_SDK_LOCK_TASK_FEATURES) {
+                    d.setLockTaskFeatures(a, lockTaskFeatures(app))
+                }
                 d.setStatusBarDisabled(a, true)
             }
             runCatching {

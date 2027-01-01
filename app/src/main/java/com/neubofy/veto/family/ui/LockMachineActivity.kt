@@ -80,6 +80,11 @@ class LockMachineActivity : AppCompatActivity() {
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        // Android 8.1+ 用官方 setShowWhenLocked/setTurnScreenOn，比旧 window flag 更可靠
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         hideSystemUi()
         buildUi(store)
         renderSessionStatus()
@@ -215,6 +220,27 @@ class LockMachineActivity : AppCompatActivity() {
         }
         infoCard.addView(contactText)
         root.addView(infoCard)
+
+        // 救援入口：Lock Task 只允许白名单包启动，这里与 LockController 的拨号器白名单配合，
+        // 保证锁机状态仍可拨打紧急电话；任何情况下都不得禁用紧急呼叫。
+        root.addView(TextView(this).apply {
+            text = "紧急呼叫 110"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            background = roundDark(Color.parseColor("#3A1D1D"), 12f)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(16) }
+            setOnClickListener {
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:110")))
+                }
+            }
+        })
 
         // Live tracking status line with green dot
         val liveRow = LinearLayout(this).apply {

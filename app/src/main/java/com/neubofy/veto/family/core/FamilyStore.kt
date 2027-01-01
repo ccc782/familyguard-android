@@ -495,6 +495,8 @@ class FamilyStore private constructor(private val appContext: Context) {
                 auditFile.writeText(lines.joinToString("\n") + "\n", Charsets.UTF_8)
             }
         }
+        // 同步写入 SQLCipher 加密库：明文 jsonl 仅作快速读取，加密库承载长期取证记录
+        runCatching { SecureEventStore.recordEvent(appContext, kind, summary, targetId, actorName) }
     }
 
     fun recentAudit(max: Int = 200): List<AuditItem> = synchronized(auditLock) {

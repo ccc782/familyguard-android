@@ -80,6 +80,29 @@ app/src/main/java/com/neubofy/veto/
 ## 许可说明
 底座来源于开源项目 Veto（遵循其原开源许可证），新增家庭互助与防盗模块为自有代码。本软件仅限家庭成员授权设备间互助与防丢防盗用途。
 
+## 开源深度融合（分支 integration/open-source-fusion）
+
+本轮把已找到的相关开源项目中**真正有价值、且与防盗目标直接相关**的实现适配进统一调用链，而不是堆叠多个 APK 或互不兼容的服务：
+
+| 统一引擎 | 落地实现 | 来源 |
+|---|---|---|
+| Device Security（统一 Lock Engine） | `lock/LockController.kt` + `core/PolicyRules.kt`(`LockTaskPolicy`) | Veto + FMD + **FreeKiosk** |
+| Risk Detection | `core/RiskEngine.kt`（纯 JVM，多信号评分） | Anti-Theft MVP + mobile-device-security 优先级 |
+| Secure Storage | `core/SecureEventStore.kt`（SQLCipher 加密库） | **SQLCipher** |
+| Crypto | `crypto/TinkCrypto.kt`（HKDF + AEAD 二次加密） | **Google Tink** |
+| Background Task | `workers/EvidenceSyncWorker.kt`（离线补发重试） | **AndroidX WorkManager** |
+| Communication | `relay-server/` + `net/RelayManager.kt` | 自研 + FMD Server 机制借鉴 |
+
+关键取舍（详见 `deliverables/open-source-inventory.md`）：
+
+- **FreeKiosk（MIT）**：只移植 Lock Task 白名单构建、`LOCK_TASK_FEATURE_*` 位运算、**API 28 门槛**（低版本调用 `setLockTaskFeatures` 会抛 `NoSuchMethodError`）、`lockNow` 与 Keyguard 兼容顺序。**不移植** React Native 桥接、WebView 数字标牌、云管理、DO 自动重开无障碍、本机 PIN 直接退出 Kiosk。
+- **紧急呼叫红线**：FreeKiosk 中任何可能阻碍紧急呼叫的配置一律未采用；FamilyGuard 反向强化——把真实已安装的紧急拨号器加入 Lock Task 白名单，并在锁机页提供「紧急呼叫 110」入口。
+- **Tink / SQLCipher**：只作补充，不替换既有 Ed25519 `FCMD1` 信封与 AES-256-GCM `mediaKey` 体系，旧设备与新协议保持兼容；SQLCipher 不可用时**绝不降级为明文 SQLite**。
+- **WorkManager**：只做离线堆积物的持久重试，**不承担实时通信**（实时走 LAN 直连 + 中继长轮询）。
+- **协议不变**：`relay-server` 仍是盲转发 AES-GCM 密文，不存私钥、恢复密码或证据文件。
+
+许可证：FamilyGuard 整体 GPL-3.0；所含 MIT / Apache-2.0 / BSD 组件均与其兼容，版权与来源见 `NOTICE` 与 `docs/open-source-intake/THIRD_PARTY_LICENSES.md`。
+
 ## Phase 1：九大类权限管理系统（分支 phase1/permission-and-recovery-foundation）
 
 安全授权原则：**所有权限均由用户本人手动在系统弹窗或系统设置页确认开启**——禁止无障碍自动点击授权按钮、禁止静默授予运行时权限、无障碍也必须由用户手动进入系统设置开启。

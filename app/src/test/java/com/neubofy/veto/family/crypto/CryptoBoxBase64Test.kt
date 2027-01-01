@@ -47,8 +47,9 @@ class CryptoBoxBase64Test {
         val token = CryptoBox.randomToken(12)
         assertEquals(16, token.length)
         assertTrue(token.matches(Regex("^[A-Za-z0-9_-]+$")))
-        // b64 编码 3 字节随机种子应带标准填充，但 token 去掉 = 后仍可由 unb64 还原 12 字节
-        val raw12 = CryptoBox.unb64(token + "==")
+        // randomToken 是 URL-safe 变体（+ -> -、/ -> _），解码前需换回标准字母表再补填充
+        val standard = token.replace('-', '+').replace('_', '/') + "=="
+        val raw12 = CryptoBox.unb64(standard)
         assertEquals(12, raw12.size)
 
         val salt = CryptoBox.newSaltB64()

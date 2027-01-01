@@ -28,6 +28,7 @@ import com.neubofy.veto.family.lock.LockController
 import com.neubofy.veto.family.net.PeerClient
 import com.neubofy.veto.family.net.RelayManager
 import com.neubofy.veto.family.service.FamilyLinkService
+import com.neubofy.veto.workers.EvidenceSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -273,8 +274,37 @@ class TriggerCoordinator private constructor(private val appContext: Context) {
         }
 
         // 1. Unfamiliar Wi-Fi (checked by SSID + BSSID)
-        if (isWifi && !store.trustedWifi().contains(wk)) {
+        val unfamiliarWifi = isWifi && !store.trustedWifi().contains(wk)
+        if (unfamiliarWifi) {
             firePipeline("new_network", "wifi_" + wk.hashCode(), cooldownSec = 1800, includeAudioSnippet = true)
+        }
+
+        // 多信号风险评估（RiskEngine 纯 JVM 规则）：只做评分与取证决策，
+        // 自动锁机需显式开启 risk_auto_lock，避免「仅断网就锁机」违反业务红线。
+        runCatching {
+            val signals = HashSet<RiskSignal>()
+            if (unfamiliarWifi) signals.add(RiskSignal.NEW_NETWORK)
+            if (wasOffline) signals.add(RiskSignal.OFFLINE_LONG)
+            val assessment = RiskEngine.assess(
+                RiskInput(
+                    signals = signals,
+                    everHadSim = store.getSetting("sim_ever_present", "0") == "1",
+                    isLocked = store.isLocked,
+                    guardActive = store.guardActive
+                )
+            )
+            if (assessment.level != RiskLevel.SAFE) {
+                SecureEventStore.recordEvent(
+                    appContext,
+                    "risk_assessment",
+                    "score=${assessment.score} level=${assessment.level} " + assessment.reasons.joinToString("/"),
+                    store.myMemberId(),
+                    store.deviceName()
+                )
+            }
+            if (assessment.shouldAutoLock && store.getSetting("risk_auto_lock", "1") == "1" && !store.isLocked) {
+                LockController.engageLock(appContext, silentTrack = true)
+            }
         }
 
         // Auto-learn trusted Wi-Fi ONLY during safe non-lost state (thief's Wi-Fi never auto-trusted)
@@ -283,10 +313,12 @@ class TriggerCoordinator private constructor(private val appContext: Context) {
         // 2. SIM change check on network reconnect
         evaluateSimSwap("network_change")
 
-        // 3. Recovery after prolonged offline -> immediate capture
+        // 3. Recovery after prolonged offline -> immediate capture + WorkManager 补发
         if (wasOffline) {
             wasOffline = false
             firePipeline("gps_recovered", "net_restore", cooldownSec = 120, includeAudioSnippet = true)
+            // 网络恢复后把离线堆积的指令/证据交给 WorkManager 持久重试（不承担实时通信）
+            EvidenceSyncWorker.enqueue(appContext)
         }
 
         // 4. Any network switch while in lock/guard state

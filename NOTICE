@@ -8,3 +8,57 @@ This program is free software: you can redistribute it and/or modify it under th
 This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
 
 Some icons or dependencies used within the application may be subject to their own open-source licenses, which are listed within the application's About/Licenses screen.
+
+--------------------------------------------------------------------
+FreeKiosk
+Copyright (c) 2025 Rushb
+MIT License
+
+The device-lock policy in this product (Lock Task feature-flag computation,
+emergency-dialer whitelisting, the API 28 gate for setLockTaskFeatures, and the
+lockNow/keyguard compatibility ordering) is adapted from FreeKiosk:
+https://github.com/RushB-fr/freekiosk (v2.2.0, commit bc2e9bc9)
+
+The adapted portions remain available under the MIT License; the combined
+work is distributed under GPL-3.0 as a whole. Full texts:
+  - GPL-3.0: see LICENSE
+  - MIT (FreeKiosk): see docs/open-source-intake/THIRD_PARTY_LICENSES.md
+
+No FreeKiosk WebView signage, cloud management or config UI code was copied;
+only the Android DevicePolicyManager lock-task behaviour was adapted.
+
+--------------------------------------------------------------------
+Other open-source components adapted or integrated
+(see docs/open-source-intake/THIRD_PARTY_LICENSES.md for full texts)
+
+Anti-Theft Android App (MIT, Copyright (c) 2025 Ramtin)
+  Multi-signal risk scoring and encrypted local evidence storage ideas
+  were re-designed into family/core/RiskEngine.kt and
+  family/core/SecureEventStore.kt. Emergency dialing and voice
+  authentication were deliberately NOT ported.
+
+Google Tink (Apache-2.0, Copyright 2022 Google LLC)
+  Used via crypto/TinkCrypto.kt for HKDF-derived purpose-separated keys
+  and a second-layer AEAD on evidence bundles. The existing Ed25519
+  FCMD1 envelope and AES-256-GCM mediaKey scheme are unchanged.
+
+SQLCipher for Android (BSD-style, Copyright Zetetic LLC)
+  Used via family/core/SecureEventStore.kt to encrypt offline events,
+  location history, evidence metadata and sync state. The database
+  passphrase is wrapped by the Android Keystore and never stored in
+  plaintext; the store never falls back to unencrypted SQLite.
+
+AndroidX CameraX / Camera2 (Apache-2.0, The Android Open Source Project)
+  Same single camera stack as before (CaptureEngine + DummyCameraxActivity);
+  no second implementation was added and camera permission/privacy
+  indicators are never bypassed.
+
+AndroidX WorkManager (Apache-2.0, The Android Open Source Project)
+  Used via workers/EvidenceSyncWorker.kt for persistent retry of offline
+  backlogs. It is not used as a real-time channel.
+
+FMD Android / FMD Server / server-protocol (GPL-3.0)
+  Veto is derived from FMD Android, so those capabilities are retained.
+  Server-side mechanisms (device registry, command delivery ACK, TTL
+  cleanup, presence) were re-implemented from scratch in relay-server/;
+  no FMD Server source file was copied and no PHP stack was introduced.
